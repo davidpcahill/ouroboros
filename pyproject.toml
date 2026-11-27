@@ -24,10 +24,7 @@ dev = ["pytest>=8.0", "openai>=1.40"]
 ouroboros = "ouroboros.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["ouroboros"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"ouroboros/builtin_tasks" = "ouroboros/builtin_tasks"
+packages = ["ouroboros"]  # includes ouroboros/builtin_tasks and ouroboros/ouro_eval.py
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

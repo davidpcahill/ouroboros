@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 from pydantic import BaseModel, ValidationError
 
 from ouroboros.context import Context
-from ouroboros.llm import FatalProviderError, ProviderError, ToolSpec, WebOptions
-from ouroboros.llm.pricing import cost_usd
+from ouroboros.llm import FatalProviderError, ProviderError, ToolSpec, WebOptions, needs_price
+from ouroboros.llm.pricing import cost_usd, known
 from ouroboros.safety import Budget, BudgetExceeded, StopRequested
 from ouroboros.util import Trace, truncate
 
@@ -87,14 +87,41 @@ class AgentRunner:
         self.experiment_id = experiment_id
         self.round_id = round_id
         self.web = web
+        self.web_used = 0  # server-side web requests this session (counted for every provider)
+        # A stateless provider (claude-cli) re-sends the transcript as text on every call, so the
+        # web options may change between calls; see _web_for_request.
+        self.stateless = bool(getattr(self.provider, "stateless", False))
         self.turn_note = turn_note
         self.messages: list[dict] = []
         llm = ctx.cfg.llm
         self._price_override = (llm.price_in, llm.price_out)
+        name, model = self.provider.name, self.provider.model
+        if needs_price(llm, name, model):
+            # Running is still allowed (local endpoints are often free); the human must know.
+            ctx.emit_once(
+                f"unpriced:{name}:{model}", "unpriced_model", "alert", provider=name, model=model,
+                reason=(f"no price is known for {name} model {model!r}: its calls are recorded as $0, so the "
+                        "USD budgets do not limit it. Set llm.price_in and llm.price_out (USD per million "
+                        "tokens; 0 for a free local endpoint). They apply only to models without a built-in "
+                        "price."),
+            )
 
     def _result(self, reason: str, turns: int, cost: float, denials: int, text: str = "", error: str | None = None) -> RunResult:
         self.trace.write("stop", reason=reason, turns=turns, cost=cost, error=error)
         return RunResult(reason, turns, cost, denials, text, error)
+
+    def _web_for_request(self) -> WebOptions | None:
+        """The web options for the next request.
+
+        The Anthropic API binds replayed thinking blocks to the tools array, so a stateful
+        provider gets the configured options unchanged on every request: web.max_uses is then
+        a per-request cap that the API enforces. A stateless provider gets the same options with
+        ``left`` set to what is left of the session's allowance (max_uses stays the session total,
+        so its system prompt does not change), and no web at all once it is spent."""
+        if self.web is None or not self.stateless:
+            return self.web
+        left = self.web.max_uses - self.web_used
+        return replace(self.web, left=left) if left > 0 else None
 
     def _dispatch(self, name: str, raw_input: dict) -> ToolOutput:
         tool = self.tools.get(name)
@@ -135,7 +162,7 @@ class AgentRunner:
                 return self._result("budget", turn - 1, cost, denials, last_text, str(e))
             try:
                 resp = self.provider.complete(
-                    system=self.system, messages=self.messages, tools=specs, effort=self.effort, web=self.web
+                    system=self.system, messages=self.messages, tools=specs, effort=self.effort, web=self._web_for_request()
                 )
             except Exception as e:  # ProviderError, or an SDK/auth error the provider did not map
                 msg = str(e) if isinstance(e, ProviderError) else f"{type(e).__name__}: {e}"
@@ -150,11 +177,19 @@ class AgentRunner:
             if resp.cost_usd is not None:
                 c = resp.cost_usd
             else:
-                c = cost_usd(resp.model or self.provider.model, resp.usage, self._price_override)
-                if c == 0.0 and resp.model not in ("mock", "") and self._price_override == (None, None):
-                    c = cost_usd(self.provider.model, resp.usage)
+                priced_as = resp.model or self.provider.model
+                if not known(priced_as):  # an unlisted id for the configured model
+                    priced_as = self.provider.model
+                c = cost_usd(priced_as, resp.usage, self._price_override)
             cost += c
             self.budget.charge(c)
+            used = resp.usage.web_search + resp.usage.web_fetch
+            if self.web is not None and used:
+                self.web_used += used
+                # The session allowance is enforced only for stateless providers; others cap per request.
+                left = {"left": max(0, self.web.max_uses - self.web_used)} if self.stateless else {}
+                ctx.emit("web", "info", self.round_id, self.experiment_id, action="server", role=self.role,
+                         searches=resp.usage.web_search, fetches=resp.usage.web_fetch, total=self.web_used, **left)
             ctx.store.log_llm_call(
                 role=self.role, model=resp.model or self.provider.model, usage=resp.usage, cost=c,
                 experiment_id=self.experiment_id, round_id=self.round_id,

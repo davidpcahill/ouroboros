@@ -36,6 +36,16 @@ class Usage:
     output_tokens: int = 0
     cache_read: int = 0
     cache_write: int = 0
+    # Server-side web tool requests (Anthropic): searches are billed per request.
+    web_search: int = 0
+    web_fetch: int = 0
+    # Largest single-request prompt among the summed requests. Long-prompt price
+    # tiers apply per request, so a sum of continuation requests must not trigger them.
+    prompt_peak: int = 0
+
+    @property
+    def prompt_tokens(self) -> int:
+        return self.input_tokens + self.cache_read + self.cache_write
 
     def __add__(self, other: "Usage") -> "Usage":
         return Usage(
@@ -43,6 +53,9 @@ class Usage:
             self.output_tokens + other.output_tokens,
             self.cache_read + other.cache_read,
             self.cache_write + other.cache_write,
+            self.web_search + other.web_search,
+            self.web_fetch + other.web_fetch,
+            max(self.prompt_peak or self.prompt_tokens, other.prompt_peak or other.prompt_tokens),
         )
 
 
@@ -63,10 +76,19 @@ class LLMResponse:
 
 @dataclass
 class WebOptions:
-    """Server-side web tools (Anthropic). Host-side web is a normal client tool."""
+    """Server-side web tools (Anthropic, claude-cli). Host-side web is a normal client tool.
+
+    max_uses is the configured allowance. The runner sends the same options for a whole
+    conversation: to the Anthropic API max_uses is a per-request cap. A stateless provider
+    (see Provider.stateless) also gets ``left``, what is left of the session's allowance, so
+    that everything else (its cached system prompt) stays the same; once nothing is left the
+    runner sends no web options at all.
+    """
 
     allowed_domains: list[str]
     max_uses: int = 5
+    # Only for stateless providers; never part of a request whose tools must stay identical.
+    left: int | None = None
 
 
 class ProviderError(RuntimeError):
@@ -78,6 +100,10 @@ class FatalProviderError(ProviderError):
 
 
 class Provider(Protocol):
+    """A model backend. A provider may also set a class attribute ``stateless = True`` when
+    each call re-sends the conversation as plain text (no thinking-block replay), so request
+    options such as the web tools may change between calls. Absent means False."""
+
     name: str
     model: str
 

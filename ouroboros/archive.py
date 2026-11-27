@@ -31,10 +31,16 @@ def ensure_seed(ctx: Context, task: TaskSpec) -> sqlite3.Row:
     if not grade.ok:
         raise TaskBroken(f"seed program for task {task.name!r} failed grading: {grade.error}\n{grade.output_tail}")
     pid = new_id("p-")
-    ctx.store.add_program(
-        id=pid, task=task.name, parent_id=None, experiment_id=None, code=code, code_hash=sha(code),
-        dev_score=None, holdout_score=grade.score, metrics="{}", status="seed", direction="seed",
-    )
+    # Grading takes seconds, so another process may have added the seed meanwhile:
+    # check again and insert under one write lock, so a task has exactly one baseline.
+    with ctx.store.tx():
+        row = ctx.store.seed_program(task.name)
+        if row is not None:
+            return row
+        ctx.store.add_program(
+            id=pid, task=task.name, parent_id=None, experiment_id=None, code=code, code_hash=sha(code),
+            dev_score=None, holdout_score=grade.score, metrics="{}", status="seed", direction="seed",
+        )
     ctx.emit("baseline", "info", task=task.name, score=grade.score)
     return ctx.store.program(pid)
 

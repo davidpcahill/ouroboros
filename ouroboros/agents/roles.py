@@ -197,8 +197,18 @@ def review(ctx: Context, task: TaskSpec, *, parent_code: str, code: str, parent_
                          effort="medium", max_turns=3, budget=budget, trace=trace, round_id=round_id,
                          experiment_id=experiment_id)
     res = runner.run(user)
+    # A budget stop counts as a stop: the round budget has no limit of its own, so this is the
+    # global daily or total cap, and the reviewer never ran.
+    stop = res.stop_reason in ("stopped", "budget") or ctx.kill.is_set() or ctx.kill.halted(experiment_id)
+    if not got and stop:
+        # A stop, halt or spent budget (a human's stop, or a fatal provider error during this
+        # review, which sets the kill switch) must never let a program skip review into the
+        # archive: hold it for a human to approve or reject.
+        why = res.error or ctx.kill.reason() or ctx.kill.halted(experiment_id) or "stopped"
+        return Review("held", [f"review skipped: {why}"], 0.0, error=why)
     if not got:
-        # No verdict (provider error, budget): accept on the grader's word, and say so.
+        # No verdict (non-fatal provider error, no tool call, turn limit): accept on the
+        # grader's word, and say so.
         return Review("accept", [f"reviewer gave no verdict ({res.stop_reason})"], 0.0, error=res.error or res.stop_reason)
     r = got[0]
     return Review(r.verdict, r.issues, r.confidence)

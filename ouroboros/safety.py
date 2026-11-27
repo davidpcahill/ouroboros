@@ -102,7 +102,9 @@ class KillSwitch:
         self.local: str | None = None  # in-process stop (Ctrl-C); does not touch other processes
 
     def interrupt(self, reason: str) -> None:
-        self.local = reason
+        # A provider failure is the reason the run cannot continue; a later Ctrl-C must not hide it.
+        if self.local is None or not self.local.startswith("provider error: "):
+            self.local = reason
 
     def is_set(self) -> bool:
         return self.local is not None or self.path.exists()

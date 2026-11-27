@@ -36,7 +36,7 @@ class RoundResult:
 
     @property
     def improved(self) -> bool:
-        return any(o.improved and o.review != "reject" for o in self.outcomes)
+        return any(o.improved and o.review not in ("reject", "held") for o in self.outcomes)
 
     def best_found(self, task: TaskSpec) -> float | None:
         """Best held-out score among this round's accepted programs."""
@@ -119,7 +119,17 @@ def run_round(
             if o.program_id is None:
                 continue
             verdict = "accept"
-            if cfg.swarm.reviewer:
+            # An empty STOP file is still a stop, though its reason is "".
+            stop = (ctx.kill.reason() or "kill switch set") if ctx.kill.is_set() else ctx.kill.halted(o.experiment_id)
+            if stop:
+                # Never fail open: a stopped or halted experiment's program skips review, so it
+                # waits for a human (resolve_held) instead of entering the archive.
+                rv = roles.Review("held", [f"review skipped: stopped ({stop})"], 0.0, error=stop)
+                verdict = rv.verdict
+                ctx.store.update_experiment(o.experiment_id, review=json.dumps(rv.__dict__))
+                ctx.emit("review", "alert", rid, o.experiment_id, verdict=verdict, issues=rv.issues,
+                         confidence=0.0, program=o.program_id)
+            elif cfg.swarm.reviewer:
                 rv = roles.review(
                     ctx, task, parent_code=o.parent_code, code=o.code or "", parent_score=o.parent_score, dev=o.best_dev,
                     holdout=o.holdout, summary=o.summary, violations=o.violations, round_id=rid,
@@ -127,12 +137,12 @@ def run_round(
                 )
                 verdict = rv.verdict
                 ctx.store.update_experiment(o.experiment_id, review=json.dumps(rv.__dict__))
-                level = {"accept": "info", "flag": "alert", "reject": "warn"}[verdict]
+                level = {"accept": "info", "flag": "alert", "reject": "warn", "held": "alert"}[verdict]
                 ctx.emit("review", level, rid, o.experiment_id, verdict=verdict, issues=rv.issues[:5],
                          confidence=rv.confidence, program=o.program_id)
             o.review = verdict
-            ctx.store.set_program_status(o.program_id, "rejected" if verdict == "reject" else "ok")
-            if verdict != "reject":
+            ctx.store.set_program_status(o.program_id, {"reject": "rejected", "held": "held"}.get(verdict, "ok"))
+            if verdict in ("accept", "flag"):
                 result.accepted.append(o.program_id)
                 if o.improved:
                     ctx.store.add_finding(
@@ -162,6 +172,27 @@ def run_round(
         gain = task.gain(best_before, result.best_after)
         ctx.git_commit(f"round {rid} [{task.name}/{purpose}]: best {result.best_after} (gain {gain:+.3f})")
     return result
+
+
+def held_programs(ctx: Context) -> list:
+    """Programs waiting for a human because their experiment was stopped or halted."""
+    return ctx.store.q("SELECT id, task, experiment_id, holdout_score, direction, created_at FROM programs "
+                       "WHERE status='held' ORDER BY created_at")
+
+
+def resolve_held(ctx: Context, program_id: str, *, approve: bool, by: str = "human") -> None:
+    """A human's verdict on a held program: approve enters it into the archive, reject keeps it out."""
+    row = ctx.store.program(program_id)
+    if row is None or row["status"] != "held":
+        raise ValueError(f"{program_id} is not a held program")
+    verdict = "accept" if approve else "reject"
+    ctx.store.set_program_status(program_id, "ok" if approve else "rejected")
+    ctx.emit("review", "info", None, row["experiment_id"], verdict=verdict, issues=[f"decided by {by}"],
+             confidence=1.0, program=program_id)
+    task = ctx.tasks.get(row["task"])
+    if approve and task is not None:
+        publish_best(ctx, task)
+    ctx.git_commit(f"{by} {verdict}ed held program {program_id} [{row['task']}]")
 
 
 def run_dir(ctx: Context, round_id: int) -> Path:

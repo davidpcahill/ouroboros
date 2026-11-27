@@ -26,16 +26,25 @@ class LoopReport:
 
 
 class Ouroboros:
-    def __init__(self, cfg: Config, *, provider: str | None = None, sandbox: str | None = None, seed: int | None = None) -> None:
+    def __init__(self, cfg: Config, *, provider: str | None = None, sandbox: str | None = None, seed: int | None = None,
+                 with_sandbox: bool = True) -> None:
+        """``with_sandbox=False``: for commands that only use the database (see context.NoSandbox)."""
         self.cfg = cfg
-        self.ctx: Context = build_context(cfg, provider=provider, sandbox_backend=sandbox)
+        self.ctx: Context = build_context(cfg, provider=provider, sandbox_backend=sandbox, with_sandbox=with_sandbox)
         self.rng = random.Random(seed)
         self.evolver = Evolver(self.ctx, self.rng)
         self.watchdog = Watchdog(self.ctx)
         self.ctx.listeners.append(self.watchdog)
+        # Rows left 'running' by a process that died (kill -9, OOM, closed terminal)
+        # would otherwise show as live agents forever.
+        gone = self.ctx.store.reconcile_abandoned()
+        if any(gone.values()):
+            self.ctx.emit("abandoned", "warn", rounds=gone["rounds"], experiments=gone["experiments"],
+                          reason="their process is no longer running")
 
-    def close(self) -> None:
-        self.ctx.store.close()
+    def close(self, timeout: float | None = None) -> None:
+        """``timeout``: on a forced exit, do not wait longer than this for a busy store."""
+        self.ctx.store.close(timeout)
 
     # ---- task choice -----------------------------------------------------------------
     def task_stats(self) -> dict[str, tuple[int, float]]:
@@ -68,7 +77,9 @@ class Ouroboros:
                  turns: int | None = None, on_round: Callable[[RoundResult], None] | None = None) -> list[RoundResult]:
         out = []
         genome = self.evolver.active()
-        for _ in range(rounds):
+        for i in range(rounds):
+            if i and self.ctx.kill.local is not None:
+                break  # an in-process stop (fatal provider error, Ctrl-C): the CLI reports why
             spec = self.ctx.tasks[task] if task else self.choose_task()
             r = run_round(self.ctx, spec, genome, mode=mode or "swarm", workers=workers, turns=turns, rng=self.rng)
             out.append(r)
@@ -78,7 +89,9 @@ class Ouroboros:
 
     def evolve(self, generations: int = 1, on_generation: Callable[[GenerationResult], None] | None = None) -> list[GenerationResult]:
         out = []
-        for _ in range(generations):
+        for i in range(generations):
+            if i and self.ctx.kill.local is not None:
+                break
             g = self.evolver.generation()
             out.append(g)
             if on_generation:

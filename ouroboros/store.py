@@ -4,7 +4,9 @@ blackboard, LLM spend, and the event stream the live monitor reads."""
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -20,17 +22,17 @@ CREATE TABLE IF NOT EXISTS genomes(
   body TEXT, rationale TEXT);
 CREATE TABLE IF NOT EXISTS genome_evals(
   id INTEGER PRIMARY KEY AUTOINCREMENT, genome_id TEXT, task TEXT, gain REAL, score REAL,
-  baseline REAL, round_id INT, created_at TEXT);
+  baseline REAL, round_id INT, created_at TEXT, sample TEXT, settings TEXT, complete INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS rounds(
   id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, genome_id TEXT, mode TEXT, status TEXT,
   started_at TEXT, finished_at TEXT, best_before REAL, best_after REAL, cost_usd REAL DEFAULT 0,
-  summary TEXT);
+  summary TEXT, pid INT, host TEXT);
 CREATE TABLE IF NOT EXISTS experiments(
   id INTEGER PRIMARY KEY AUTOINCREMENT, round_id INT, task TEXT, genome_id TEXT, worker INT,
   direction TEXT, parent_program_id TEXT, status TEXT, stop_reason TEXT, started_at TEXT,
   finished_at TEXT, turns INT DEFAULT 0, evals INT DEFAULT 0, cost_usd REAL DEFAULT 0,
   program_id TEXT, parent_score REAL, dev_score REAL, holdout_score REAL, review TEXT,
-  denials INT DEFAULT 0, summary TEXT, run_dir TEXT);
+  denials INT DEFAULT 0, summary TEXT, run_dir TEXT, pid INT, host TEXT);
 CREATE TABLE IF NOT EXISTS programs(
   id TEXT PRIMARY KEY, task TEXT, parent_id TEXT, experiment_id INT, code TEXT, code_hash TEXT,
   dev_score REAL, holdout_score REAL, metrics TEXT, status TEXT, children INT DEFAULT 0,
@@ -59,9 +61,29 @@ CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(name, description, code
 """
 
 
+HOST = socket.gethostname()
+
+
 def fts_query(text: str) -> str:
     tokens = [t for t in re.findall(r"[A-Za-z0-9_]{2,}", text.lower())][:12]
     return " OR ".join(f'"{t}"' for t in tokens)
+
+
+def owner_dead(pid: int | None, host: str | None, *, own_pid_is_dead: bool = False) -> bool:
+    """True only when the process that owns a row is known to be gone: it ran on this host
+    and its pid no longer exists. Rows from other hosts (or without an owner) are left alone.
+    ``own_pid_is_dead`` is for startup, when no row can belong to this process yet."""
+    if pid is None or host != HOST or os.name == "nt":  # os.kill(pid, 0) terminates on Windows
+        return False
+    if pid == os.getpid():
+        return own_pid_is_dead
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:  # EPERM: alive, owned by another user
+        return False
+    return False
 
 
 class Store:
@@ -74,15 +96,42 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
         try:
             self.conn.executescript(FTS_SCHEMA)
             self.fts = True
         except sqlite3.OperationalError:
             self.fts = False
 
-    def close(self) -> None:
-        with self._lock:
+    def _migrate(self) -> None:
+        """Add columns that SCHEMA has and an older database lacks."""
+        ref = sqlite3.connect(":memory:")
+        try:
+            ref.executescript(SCHEMA)
+            tables = [r[0] for r in ref.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+            for table in tables:
+                have = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+                for _, name, typ, _, default, _ in ref.execute(f"PRAGMA table_info({table})"):
+                    if name in have:
+                        continue
+                    try:
+                        self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}" + (f" DEFAULT {default}" if default is not None else ""))
+                    except sqlite3.OperationalError as e:
+                        if "duplicate column" not in str(e):  # another process migrated it first
+                            raise
+        finally:
+            ref.close()
+
+    def close(self, timeout: float | None = None) -> bool:
+        """Close the connection. With ``timeout``, give up (and leave it open) if another
+        thread holds the store that long; used on the way out of a process that must not hang."""
+        if not self._lock.acquire(timeout=-1 if timeout is None else max(0.0, timeout)):
+            return False
+        try:
             self.conn.close()
+        finally:
+            self._lock.release()
+        return True
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -160,20 +209,39 @@ class Store:
             return self.q("SELECT * FROM genomes WHERE status=? ORDER BY created_at", (status,))
         return self.q("SELECT * FROM genomes ORDER BY created_at")
 
-    def add_genome_eval(self, genome_id: str, task: str, gain: float, score: float | None, baseline: float | None, round_id: int | None) -> None:
+    def add_genome_eval(self, genome_id: str, task: str, gain: float, score: float | None, baseline: float | None,
+                        round_id: int | None, *, sample: str | None = None, settings: str | None = None) -> None:
         self.x(
-            "INSERT INTO genome_evals(genome_id,task,gain,score,baseline,round_id,created_at) VALUES(?,?,?,?,?,?,?)",
-            (genome_id, task, gain, score, baseline, round_id, now_iso()),
+            "INSERT INTO genome_evals(genome_id,task,gain,score,baseline,round_id,created_at,sample,settings) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (genome_id, task, gain, score, baseline, round_id, now_iso(), sample, settings),
         )
 
-    def genome_evals(self, genome_id: str) -> list[sqlite3.Row]:
-        return self.q("SELECT * FROM genome_evals WHERE genome_id=? ORDER BY id", (genome_id,))
+    def complete_genome_sample(self, sample: str) -> None:
+        """Mark a benchmark sample complete: every task and repeat finished."""
+        self.x("UPDATE genome_evals SET complete=1 WHERE sample=?", (sample,))
+
+    def genome_evals(self, genome_id: str, settings: str | None = None) -> list[sqlite3.Row]:
+        """Rows of complete benchmark samples, taken under ``settings`` (default: the
+        settings of the latest complete sample). Incomplete samples never count."""
+        settings = settings or self.latest_eval_settings()
+        return self.q("SELECT * FROM genome_evals WHERE genome_id=? AND complete=1 AND settings=? ORDER BY id",
+                      (genome_id, settings))
+
+    def genome_fitness(self, genome_id: str, settings: str | None = None) -> tuple[float | None, int]:
+        """(mean gain, number of rows) over :meth:`genome_evals`."""
+        rows = self.genome_evals(genome_id, settings)
+        return (sum(r["gain"] for r in rows) / len(rows) if rows else None), len(rows)
+
+    def latest_eval_settings(self) -> str | None:
+        r = self.one("SELECT settings FROM genome_evals WHERE complete=1 ORDER BY id DESC LIMIT 1")
+        return r["settings"] if r else None
 
     # rounds / experiments ----------------------------------------------------
     def start_round(self, task: str, genome_id: str, mode: str, best_before: float | None) -> int:
         return self.x(
-            "INSERT INTO rounds(task,genome_id,mode,status,started_at,best_before) VALUES(?,?,?,?,?,?)",
-            (task, genome_id, mode, "running", now_iso(), best_before),
+            "INSERT INTO rounds(task,genome_id,mode,status,started_at,best_before,pid,host) VALUES(?,?,?,?,?,?,?,?)",
+            (task, genome_id, mode, "running", now_iso(), best_before, os.getpid(), HOST),
         )
 
     def finish_round(self, rid: int, status: str, best_after: float | None, cost: float, summary: str) -> None:
@@ -185,12 +253,32 @@ class Store:
     def start_experiment(self, **f: Any) -> int:
         f.setdefault("started_at", now_iso())
         f.setdefault("status", "running")
+        f.setdefault("pid", os.getpid())
+        f.setdefault("host", HOST)
         cols = ",".join(f)
         return self.x(f"INSERT INTO experiments({cols}) VALUES({','.join('?' * len(f))})", tuple(f.values()))
 
     def update_experiment(self, eid: int, **f: Any) -> None:
         sets = ",".join(f"{k}=?" for k in f)
         self.x(f"UPDATE experiments SET {sets} WHERE id=?", (*f.values(), eid))
+
+    def experiment_running(self, eid: int) -> bool:
+        """The experiment exists, is running, and its process is not known to be dead."""
+        r = self.one("SELECT status, pid, host FROM experiments WHERE id=?", (eid,))
+        return r is not None and r["status"] == "running" and not owner_dead(r["pid"], r["host"])
+
+    def reconcile_abandoned(self) -> dict[str, list[int]]:
+        """Mark 'running' rounds and experiments whose process on this host has died as
+        'abandoned'. Called at startup, before this process owns any row."""
+        out: dict[str, list[int]] = {}
+        for table in ("rounds", "experiments"):
+            rows = self.q(f"SELECT id, pid, host FROM {table} WHERE status='running'")
+            dead = [r["id"] for r in rows if owner_dead(r["pid"], r["host"], own_pid_is_dead=True)]
+            extra = ", stop_reason=COALESCE(stop_reason, 'abandoned')" if table == "experiments" else ""
+            for i in dead:
+                self.x(f"UPDATE {table} SET status='abandoned', finished_at=?{extra} WHERE id=? AND status='running'", (now_iso(), i))
+            out[table] = dead
+        return out
 
     # programs --------------------------------------------------------------
     def add_program(self, **f: Any) -> None:

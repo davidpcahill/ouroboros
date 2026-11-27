@@ -94,9 +94,9 @@ def build(store: Store, tasks: dict[str, TaskSpec], out: Path) -> Path:
     parts.append("<h2>Genomes (self-improvement)</h2><table><tr><th>genome</th><th>gen</th><th>status</th><th>fitness</th>"
                  "<th>changes vs parent</th><th>rationale</th></tr>")
     bodies = {r["id"]: r for r in q("SELECT * FROM genomes ORDER BY created_at")}
+    settings = store.latest_eval_settings()
     for gid, r in bodies.items():
-        evals = store.genome_evals(gid)
-        fit = sum(x["gain"] for x in evals) / len(evals) if evals else None
+        fit = store.genome_fitness(gid, settings)[0]
         changes = ""
         if r["parent_id"] and r["parent_id"] in bodies:
             try:

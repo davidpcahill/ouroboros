@@ -40,3 +40,16 @@ def test_defaults_keep_functionality_and_human_halting():
     assert c.safety.watchdog == "alert"
     assert c.safety.max_policy_denials == 0 and c.safety.max_halts_before_stop == 0
     assert c.sandbox.network is False and c.sandbox.harden is True
+
+
+def test_host_web_guards_and_sandbox_runtime():
+    r = Config().research
+    assert (r.web_proxy, r.web_on_denied, r.web_min_interval_s) == ("none", "host", 1.0)
+    assert Config().sandbox.runtime is None
+    c = Config.model_validate({"research": {"web_proxy": "env", "web_on_denied": "url", "web_min_interval_s": 0},
+                               "sandbox": {"runtime": "runsc"}})
+    assert (c.research.web_proxy, c.research.web_on_denied, c.research.web_min_interval_s) == ("env", "url", 0)
+    assert c.sandbox.runtime == "runsc"
+    for bad in ({"web_proxy": "system"}, {"web_on_denied": "domain"}, {"web_min_interval_s": -1}):
+        with pytest.raises(ValidationError):
+            Config.model_validate({"research": bad})

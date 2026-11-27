@@ -13,9 +13,12 @@ fixed budget of 150 gradient evaluations, using only what it observes.
 
 Each seed builds four problems:
 - an ill-conditioned rotated quadratic (dim 10, condition number 1000)
-- the Rosenbrock function (dim 6)
+- the Rosenbrock function (dim 6), with coordinates mirrored about its minimiser at random
 - a quadratic with noisy gradients (dim 10, condition number 100)
 - L2-regularised logistic regression on synthetic data (dim 5, 200 examples)
+
+Every seed draws new start points and moves each problem by a random offset, so the
+minimisers, and where they sit relative to the start, are different on every seed.
 
 Write `solution.py` defining:
 

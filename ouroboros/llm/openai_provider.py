@@ -54,7 +54,7 @@ class OpenAIProvider:
         self,
         model: str,
         *,
-        max_tokens: int = 16000,
+        max_tokens: int | None = None,
         base_url: str | None = None,
         api_key_env: str | None = None,
         timeout_s: float = 900.0,
@@ -85,8 +85,11 @@ class OpenAIProvider:
         params: dict[str, Any] = {"model": self.model, "messages": to_api_messages(system, messages)}
         if tools:
             params["tools"] = to_api_tools(tools)
-        # api.openai.com wants max_completion_tokens; most compatible servers want max_tokens.
-        params["max_tokens" if self.base_url else "max_completion_tokens"] = self.max_tokens
+        # Output limits differ per model (16384 on gpt-4o), so the server's own default is
+        # used unless the user set one. api.openai.com wants max_completion_tokens; most
+        # compatible servers want max_tokens.
+        if self.max_tokens is not None:
+            params["max_tokens" if self.base_url else "max_completion_tokens"] = self.max_tokens
         try:
             resp = self.client.chat.completions.create(**params)
         except Exception as e:  # the openai SDK has its own retry policy

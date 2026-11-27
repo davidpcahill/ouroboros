@@ -189,6 +189,8 @@ def diff(a: Genome, b: Genome) -> list[str]:
             added = [s for s in vb[k] if s not in va[k]]
             removed = [s for s in va[k] if s not in vb[k]]
             out += [f"strategy +: {s}" for s in added] + [f"strategy -: {s}" for s in removed]
+            if not added and not removed:  # same items as a set: the order or the duplicates changed
+                out.append("strategy: items reordered" if sorted(va[k]) == sorted(vb[k]) else "strategy: duplicate items changed")
         else:
             out.append(f"{k}: {va[k]} -> {vb[k]}")
     return out

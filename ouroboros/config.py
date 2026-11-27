@@ -83,6 +83,9 @@ class SandboxConfig(_Strict):
     max_output_chars: int = Field(12000, ge=1000)
     # Docker hardening: non-root user, read-only root fs, no capabilities, pids limit.
     harden: bool = True
+    # Docker container runtime (docker run --runtime), e.g. "runsc" for gVisor, which puts a
+    # user-space kernel between sandboxed code and the host's. None uses Docker's default (runc).
+    runtime: str | None = None
     # Local backend on hosts without an OS sandbox (no isolation at all).
     allow_unsafe_local: bool = False
     # Researchers may ask for pip packages (docker backend; network only during build).
@@ -108,6 +111,18 @@ class ResearchConfig(_Strict):
     # Empty = any domain. Otherwise the allowlist applies to search, fetch and redirects.
     web_allowed_domains: list[str] = Field(default_factory=list)
     web_max_uses: int = Field(8, ge=1, le=100)
+    # Fetches this process makes (web = "host", or "server" on a provider without server web
+    # tools). Anthropic's server tools and the claude CLI's web tools are outside our control.
+    # Proxies: "none" connects directly so every connection is address-checked; "env" uses
+    # the environment's (or the OS's) proxy settings, for networks that require a proxy.
+    # Through a proxy the connection checks see only the proxy; the allowlist, probing and
+    # DNS checks still run on every hop.
+    web_proxy: Literal["none", "env"] = "none"
+    # A 401, 403 or 407 closes that host ("host") or that exact URL ("url") for the rest of
+    # the researcher session; later fetches there are refused as policy denials. "off" = never.
+    web_on_denied: Literal["host", "url", "off"] = "host"
+    # Fetches to one host from this process start at least this many seconds apart. 0 = off.
+    web_min_interval_s: float = Field(1.0, ge=0)
     google_api_key_env: str = "GOOGLE_API_KEY"
     google_cse_id: str | None = None
 
@@ -135,6 +150,10 @@ class EvolutionConfig(_Strict):
     eval_turns: int = Field(12, ge=3)
     eval_workers: int = Field(2, ge=1)
     eval_repeats: int = Field(1, ge=1, le=10)
+    # Benchmark the parent again next to every child, so its fitness (the mean over all its
+    # samples) regresses toward its true value instead of keeping the lucky sample that won.
+    # Each generation then costs two benchmarks; false benchmarks a genome only until it has one.
+    rebenchmark_parent: bool = True
     min_improvement: float = Field(0.02, ge=0)
     require_approval: bool = False
     rounds_between_generations: int = Field(3, ge=1)
@@ -211,7 +230,7 @@ git = true                      # commit run artifacts and genomes to a git repo
 [llm]
 provider = "anthropic"          # anthropic | claude-cli (your `claude` login) | openai | mock
 model = "claude-opus-5-5"
-max_tokens = 32000
+# max_tokens = 32000            # default; provider = "openai" sends it only when set, else the server's limit applies
 thinking = "adaptive"
 refusal_fallback = true
 # Per-role models (lead, researcher, reviewer, synthesizer, improver), e.g.:
@@ -221,6 +240,11 @@ refusal_fallback = true
 cli_path = "claude"             # claude-cli: the `claude` executable
 cli_max_concurrent = 2          # claude-cli: CLI processes at once (each uses a few hundred MB)
 cli_count_cost = false          # claude-cli: false counts subscription calls as $0 against budgets
+# Prices (USD per million tokens) for models without a built-in price, such as OpenAI or local
+# models. Without them those calls count as $0, so the USD budgets cannot limit them (you get a
+# warning). Use 0 for a free local endpoint.
+# price_in = 0.0
+# price_out = 0.0
 
 [sandbox]
 backend = "auto"                # auto | docker | local
@@ -233,6 +257,7 @@ timeout_s = 300
 # env_passthrough = ["HF_TOKEN"] # available in the sandbox when network = true
 # read_paths = ["datasets"]     # host paths readable inside the sandbox
 harden = true                   # non-root, read-only root fs, no capabilities
+# runtime = "runsc"             # Docker runtime, e.g. gVisor's runsc (default: Docker's runc)
 allow_package_install = true    # researchers may request pip packages (docker)
 allow_dockerfile = false        # researchers may supply a full Dockerfile (docker)
 
@@ -245,6 +270,10 @@ tasks = []                      # empty = all discovered tasks
 task_dirs = []                  # extra task directories, e.g. ["tasks"]
 web = "server"                  # server (Anthropic web tools) | host (this process fetches) | off
 web_allowed_domains = []        # empty = any domain
+# Fetches made by this process (web = "host", or "server" on providers without server web tools):
+web_proxy = "none"              # none (direct, every connection address-checked) | env (use proxy settings)
+web_on_denied = "host"          # host | url | off: a 401/403/407 closes that host (or URL) for the session
+web_min_interval_s = 1.0        # seconds between fetches to one host; 0 = no spacing
 # google_cse_id = "..."         # host mode search; key read from $GOOGLE_API_KEY
 
 [swarm]
@@ -260,6 +289,7 @@ mode = "swarm"                  # swarm | single
 eval_turns = 12
 eval_workers = 2
 eval_repeats = 1                # more repeats = less noisy promotion decisions
+rebenchmark_parent = true       # benchmark the parent again each generation (fitness = mean of its samples)
 min_improvement = 0.02
 require_approval = false        # true = promotions wait for `ouroboros approve`
 rounds_between_generations = 3

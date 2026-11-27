@@ -3,7 +3,10 @@
 Hardened by default: no network, non-root user, read-only root filesystem with a
 tmpfs /tmp, all capabilities dropped, no-new-privileges, pids/memory/CPU limits.
 Only the working directory (and configured read_paths, read-only) is mounted, so
-task evaluators and the database are invisible to sandboxed code.
+task evaluators and the database are invisible to sandboxed code. HOME and TMPDIR
+point at ``/work/.tmp``, inside the working directory, so caches and temp files a
+grading run's ``prepare`` leaves are deleted with it before the solution starts.
+``sandbox.runtime`` picks another OCI runtime, e.g. gVisor's ``runsc``.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from ouroboros.sandbox.base import (
 )
 from ouroboros.util import new_id, sha
 
+WORK_TMP = "/work/.tmp"  # HOME and TMPDIR inside the container
+
 
 def docker_available() -> bool:
     try:
@@ -42,7 +47,10 @@ class DockerSandbox:
             raise SandboxUnavailable("docker daemon not reachable")
         self.cfg = cfg
         self.network = cfg.network
+        self.runtime = getattr(cfg, "runtime", None) or None  # e.g. "runsc" (gVisor)
         self.isolation = "docker " + ("hardened" if cfg.harden else "default") + (", network on" if cfg.network else ", no network")
+        if self.runtime:
+            self.isolation += f", runtime {self.runtime}"
         self._build_lock = threading.Lock()
 
     def command(self, argv: list[str], workdir: Path, name: str, image: str | None, interactive: bool) -> list[str]:
@@ -50,11 +58,16 @@ class DockerSandbox:
         cmd = ["docker", "run", "--rm", "--name", name]
         if interactive:
             cmd.append("-i")
+        if self.runtime:
+            cmd += ["--runtime", str(self.runtime)]
         cmd += ["--network", "bridge" if c.network else "none"]
         cmd += ["--memory", c.memory, "--memory-swap", c.memory, "--cpus", str(c.cpus)]
         cmd += ["-v", f"{workdir}:/work:rw", "-w", "/work"]
         for k, v in {
-            "HOME": "/tmp",
+            # In the working directory, not the tmpfs /tmp: a grading run deletes what is
+            # here after prepare(), and the run's /tmp would outlive that.
+            "HOME": WORK_TMP,
+            "TMPDIR": WORK_TMP,
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONUNBUFFERED": "1",
             "PYTHONHASHSEED": "0",
@@ -91,6 +104,10 @@ class DockerSandbox:
         image: str | None = None,
     ) -> ExecResult:
         workdir = workdir.resolve()
+        try:
+            (workdir / ".tmp").mkdir(exist_ok=True)  # WORK_TMP, made by the owner of the directory
+        except OSError:
+            pass  # Python falls back to /tmp for temp files
         name = f"ouro-{new_id()}"
         cmd = self.command(argv, workdir, name, image, interactive=stdin is not None)
         cap = CaptureFiles()

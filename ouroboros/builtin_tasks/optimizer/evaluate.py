@@ -7,6 +7,8 @@ from ouro_eval import run
 
 BUDGET = 150
 DIVERGED = 1e30
+SHIFT = 3.0
+ROSEN_START = 1.5  # Rosenbrock starts in [-1.5, 1.5]^6 before mirroring and shifting
 _log10, _exp, _log, _isfinite, _sqrt = math.log10, math.exp, math.log, math.isfinite, math.sqrt
 
 
@@ -59,7 +61,12 @@ def _logistic(xs, ys, reg=0.005):
         grad = [2.0 * reg * a for a in w]
         for x, y in zip(xs, ys):
             m = y * sum(a * b for a, b in zip(w, x))
-            s = -y / (1.0 + _exp(m)) if m > -30 else -y
+            if m <= -30:
+                s = -y
+            elif m < 709.0:  # exp(m) is finite
+                s = -y / (1.0 + _exp(m))
+            else:  # 1 / (1 + e^m) is e^-m to double precision, without overflowing
+                s = -y * _exp(-m)
             for i, xi in enumerate(x):
                 grad[i] += s * xi / n
         return grad
@@ -102,8 +109,11 @@ def prepare(seed):
     h1 = _quadratic(rng, 10, 1000.0, rotate=True)
     problems.append(("quadratic", "quad", h1, None, [rng.gauss(0.0, 1.0) for _ in range(10)], 0.0))
 
-    x0 = [-1.2 if i % 2 == 0 else 1.0 for i in range(6)]
-    x0 = [a + rng.gauss(0.0, 0.1) for a in x0]
+    # Rosenbrock's start gets its own offset from the minimiser at (1, ..., 1), and
+    # below each coordinate is mirrored about the minimiser at random. (Six uniform
+    # draws take as many values from `rng` as the six Gaussian ones they replace, so
+    # the other problems are the same per seed as before.)
+    x0 = [rng.uniform(-ROSEN_START, ROSEN_START) for _ in range(6)]
     problems.append(("rosenbrock", "rosen", None, None, x0, 0.0))
 
     h3 = _quadratic(rng, 10, 100.0, rotate=False)
@@ -117,7 +127,28 @@ def prepare(seed):
         step = _solve(hess(w), g(w))
         w = [a - b for a, b in zip(w, step)]
     problems.append(("logistic", ("logistic", xs, ys), None, None, [rng.gauss(0.0, 0.5) for _ in range(5)], f(w)))
-    return problems
+
+    # Translate every problem, start point included, by a per-seed offset, so the
+    # minimisers sit somewhere new on every seed and cannot be memorised. Drawn last,
+    # so everything above is the same per seed as before the offsets existed.
+    out = []
+    for name, kind, h, noise, x0, f_star in problems:
+        shift = [rng.uniform(-SHIFT, SHIFT) for _ in x0]
+        out.append((name, kind, h, noise, [a + b for a, b in zip(x0, shift, strict=True)], f_star, shift))
+
+    # Translating moves the start and the minimiser together, so for Rosenbrock the
+    # step from x0 to the minimiser would still be the same on every seed. Mirroring
+    # each coordinate about the minimiser at random makes that step point a different
+    # way on every seed, so no fixed jump from x0 helps on average (the quadratics and
+    # the logistic problem already draw their start independently of the minimiser).
+    # A mirror is a sign flip per coordinate: gradient descent, Adam and other
+    # per-coordinate methods follow the same path as on the unmirrored function.
+    i = next(i for i, p in enumerate(out) if p[0] == "rosenbrock")
+    name, _, h, noise, x0, f_star, shift = out[i]
+    signs = [1.0 if rng.random() < 0.5 else -1.0 for _ in x0]
+    x0 = [1.0 + c + s * (a - 1.0 - c) for a, s, c in zip(x0, signs, shift, strict=True)]
+    out[i] = (name, ("rosen", signs), h, noise, x0, f_star, shift)
+    return out
 
 
 def _objective(kind, h):
@@ -126,33 +157,44 @@ def _objective(kind, h):
             hx = [sum(r[j] * x[j] for j in range(len(x))) for r in h]
             return 0.5 * sum(a * b for a, b in zip(x, hx)), hx
         return f
-    if kind == "rosen":
-        def f(x):
+    if kind[0] == "rosen":
+        signs = kind[1]
+
+        def f(z):
+            x = [1.0 + s * (v - 1.0) for s, v in zip(signs, z, strict=True)]  # mirror about the minimiser
             val = 0.0
             grad = [0.0] * len(x)
             for i in range(len(x) - 1):
-                a = x[i + 1] - x[i] ** 2
+                a = x[i + 1] - x[i] ** 2  # not x * x: libm's pow rounds differently, and scores must not move
                 b = 1.0 - x[i]
                 val += 100.0 * a * a + b * b
                 grad[i] += -400.0 * x[i] * a - 2.0 * b
                 grad[i + 1] += 200.0 * a
-            return val, grad
+            return val, [s * g for s, g in zip(signs, grad, strict=True)]
         return f
     _, xs, ys = kind
     lf, lg, _ = _logistic(xs, ys)
     return lambda x: (lf(x), lg(x))
 
 
+def _shifted(fn, shift):
+    return lambda x: fn([a - b for a, b in zip(x, shift, strict=True)])
+
+
 def evaluate(mod, problems):
     per = {}
-    for name, kind, h, noise, x0, f_star in problems:
-        fn = _objective(kind, h)
+    for name, kind, h, noise, x0, f_star, shift in problems:
+        fn = _shifted(_objective(kind, h), shift)
         dim = len(x0)
         opt = mod.Optimizer(dim, BUDGET)
         x = list(x0)
         diverged = False
         for t in range(BUDGET):
-            loss, grad = fn(x)
+            try:
+                loss, grad = fn(x)
+            except (OverflowError, ZeroDivisionError):  # a huge but finite iterate
+                diverged = True
+                break
             if not _isfinite(loss) or abs(loss) > DIVERGED:
                 diverged = True
                 break
@@ -167,8 +209,11 @@ def evaluate(mod, problems):
                 break
             x = nxt
         if not diverged:
-            final, _ = fn(x)
-            diverged = not _isfinite(final) or abs(final) > DIVERGED
+            try:
+                final, _ = fn(x)
+                diverged = not _isfinite(final) or abs(final) > DIVERGED
+            except (OverflowError, ZeroDivisionError):
+                diverged = True
         per[name] = 30.0 if diverged else _log10(max(final - f_star, 0.0) + 1e-12)
     return sum(per.values()) / len(per), per
 

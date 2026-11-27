@@ -8,17 +8,19 @@ Halting is a human decision by default. The watchdog only alerts unless
 from __future__ import annotations
 
 import errno
+import ipaddress
 import json
 import secrets
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 from ouroboros.config import Config
 from ouroboros.safety import KillSwitch
-from ouroboros.store import Store
+from ouroboros.store import Store, owner_dead
 from ouroboros.tasks import TaskSpec, discover_tasks
 
 
@@ -73,9 +75,13 @@ def snapshot(store: Store, tasks: dict[str, TaskSpec], kill: KillSwitch, cfg: Co
                   "max_daily": cfg.budget.max_daily_usd},
         "kill_switch": kill.reason() if kill.is_set() else None,
     }
-    g = q("SELECT g.id, g.generation, g.status, g.rationale, (SELECT AVG(gain) FROM genome_evals e WHERE e.genome_id=g.id) AS fitness, "
-          "(SELECT COUNT(*) FROM genome_evals e WHERE e.genome_id=g.id) AS evals FROM genomes g ORDER BY g.created_at DESC LIMIT 12")
-    out["genomes"] = [dict(r) for r in g]
+    # The active genome first: it is usually older than the rejected candidates after it.
+    g = q("SELECT id, generation, status, rationale FROM genomes ORDER BY (status='active') DESC, created_at DESC LIMIT 12")
+    settings = store.latest_eval_settings()
+    out["genomes"] = []
+    for r in g:
+        fitness, evals = store.genome_fitness(r["id"], settings)
+        out["genomes"].append(dict(r) | {"fitness": fitness, "evals": evals})
     task_rows = []
     for name, t in sorted(tasks.items()):
         rows = q("SELECT holdout_score, status FROM programs WHERE task=? AND status IN ('ok','seed') AND holdout_score IS NOT NULL", (name,))
@@ -88,10 +94,16 @@ def snapshot(store: Store, tasks: dict[str, TaskSpec], kill: KillSwitch, cfg: Co
         task_rows.append({"task": name, "direction": t.direction, "seed": seed, "best": best, "programs": len(rows),
                           "rounds": rounds, "gain": t.gain(seed, best)})
     out["tasks"] = task_rows
-    out["rounds"] = [dict(r) for r in q("SELECT id, task, mode, status, started_at, best_before, best_after, cost_usd "
-                                         "FROM rounds ORDER BY id DESC LIMIT 8")]
+    out["rounds"] = []
+    for r in q("SELECT id, task, mode, status, started_at, best_before, best_after, cost_usd, pid, host "
+               "FROM rounds ORDER BY id DESC LIMIT 8"):
+        d = dict(r)
+        pid, host = d.pop("pid"), d.pop("host")
+        if d["status"] == "running" and owner_dead(pid, host):
+            d["status"] = "abandoned"
+        out["rounds"].append(d)
     live = q(
-        "SELECT x.id, x.round_id, x.task, x.worker, x.direction, x.parent_score, x.started_at, "
+        "SELECT x.id, x.round_id, x.task, x.worker, x.direction, x.parent_score, x.started_at, x.pid, x.host, "
         "(SELECT COUNT(*) FROM llm_calls c WHERE c.experiment_id=x.id) AS turns, "
         "(SELECT COALESCE(SUM(cost_usd),0) FROM llm_calls c WHERE c.experiment_id=x.id) AS cost, "
         "(SELECT COUNT(*) FROM events e WHERE e.experiment_id=x.id AND e.kind='grade') AS evals, "
@@ -102,6 +114,8 @@ def snapshot(store: Store, tasks: dict[str, TaskSpec], kill: KillSwitch, cfg: Co
     running = []
     for r in live:
         d = dict(r)
+        if owner_dead(d.pop("pid"), d.pop("host")):  # its process died; not a running agent
+            continue
         last = json.loads(d.pop("last_turn") or "{}")
         d["last_tools"] = last.get("tools", [])
         d["halt_requested"] = store.get_meta(f"halt:{r['id']}")
@@ -120,6 +134,9 @@ def snapshot(store: Store, tasks: dict[str, TaskSpec], kill: KillSwitch, cfg: Co
     ev = q("SELECT id, ts, kind, level, round_id, experiment_id, data FROM events WHERE level!='debug' ORDER BY id DESC LIMIT 40")
     out["events"] = [dict(r) | {"data": json.loads(r["data"] or "{}")} for r in ev]
     out["alerts"] = [e for e in out["events"] if e["level"] in ("alert", "error")][:10]
+    # Programs from stopped or halted experiments, unreviewed until a human decides.
+    out["held"] = [dict(r) for r in q("SELECT id, task, experiment_id, holdout_score FROM programs "
+                                      "WHERE status='held' ORDER BY created_at DESC LIMIT 20")]
     return out
 
 
@@ -164,19 +181,21 @@ def render(snap: dict):
     if act:
         head.append(f"   genome {act['id']} gen {act['generation']} fitness {_fmt(act['fitness'])}")
 
+    # Strings from the database (some written by agents) go in as Text, never as markup:
+    # a "[/]" in a direction title would otherwise raise MarkupError and kill the dashboard.
     tt = Table(title="Tasks (held-out scores)", expand=True)
     for c in ("task", "dir", "seed", "best", "gain", "programs", "rounds"):
         tt.add_column(c)
     for t in snap["tasks"]:
-        tt.add_row(t["task"], t["direction"][:3], _fmt(t["seed"]), _fmt(t["best"]), f"{t['gain']:+.3f}", str(t["programs"]), str(t["rounds"]))
+        tt.add_row(Text(t["task"]), t["direction"][:3], _fmt(t["seed"]), _fmt(t["best"]), f"{t['gain']:+.3f}", str(t["programs"]), str(t["rounds"]))
 
     rt = Table(title="Running agents", expand=True)
     for c in ("exp", "round", "task", "w", "direction", "turns", "evals", "best dev", "cost", "denials", "last tools"):
         rt.add_column(c)
     for r in snap["running"]:
         style = "red" if r["halt_requested"] else ("yellow" if r["denials"] else "")
-        rt.add_row(str(r["id"]), str(r["round_id"]), r["task"], str(r["worker"]), (r["direction"] or "")[:40], str(r["turns"]),
-                   str(r["evals"]), _fmt(r["best_dev"]), f"${r['cost']:.2f}", str(r["denials"]), ",".join(r["last_tools"])[:40], style=style)
+        rt.add_row(str(r["id"]), str(r["round_id"]), Text(r["task"] or ""), str(r["worker"]), Text((r["direction"] or "")[:40]), str(r["turns"]),
+                   str(r["evals"]), _fmt(r["best_dev"]), f"${r['cost']:.2f}", str(r["denials"]), Text(",".join(r["last_tools"])[:40]), style=style)
 
     et = Table(title="Events", expand=True, show_header=False)
     et.add_column("event")
@@ -184,8 +203,13 @@ def render(snap: dict):
         style = {"alert": "bold red", "error": "red", "warn": "yellow"}.get(e["level"], "")
         et.add_row(Text(event_line(e), style=style))
     parts = [Panel(head), tt, rt, et]
+    if snap.get("held"):
+        lines = [f"{h['id']}  {h['task']}  exp {h['experiment_id']}  held-out {_fmt(h['holdout_score'])}" for h in snap["held"][:5]]
+        lines.append("decide with: ouroboros held | approve-program ID | reject-program ID")
+        parts.insert(1, Panel(Text("\n".join(lines)), title=f"Held for a human decision ({len(snap['held'])})",
+                              border_style="yellow"))
     if snap["alerts"]:
-        parts.insert(1, Panel("\n".join(event_line(a) for a in snap["alerts"][:5]), title="Alerts", border_style="red"))
+        parts.insert(1, Panel(Text("\n".join(event_line(a) for a in snap["alerts"][:5])), title="Alerts", border_style="red"))
     return Group(*parts)
 
 
@@ -228,6 +252,8 @@ button.danger{border-color:var(--red);color:var(--red)} .bar{display:flex;gap:12
 <span style="flex:1"></span><button class="danger" onclick="act('stop')">Stop everything</button><button onclick="act('resume')">Resume</button></div>
 <div id="alerts"></div>
 <h2>Tasks</h2><div class="card"><table id="tasks"></table></div>
+<div id="heldsec" hidden><h2>Held for a human decision</h2><div class="card"><table id="held"></table>
+<p class="mono">Decide with: ouroboros approve-program ID &middot; ouroboros reject-program ID</p></div></div>
 <h2>Running agents</h2><div class="card"><table id="running"></table></div>
 <h2>Recent experiments</h2><div class="card"><table id="recent"></table></div>
 <h2>Genomes</h2><div class="card"><table id="genomes"></table></div>
@@ -243,6 +269,7 @@ function table(id, cols, rows, extra) {
 }
 async function act(what, arg) {
   if (what === "stop" && !confirm("Stop all research? Running agents stop at their next step.")) return;
+  if (what === "resume" && !confirm("Clear the kill switch and let research continue?")) return;
   if (what === "halt" && !confirm("Halt experiment " + arg + "?")) return;
   await fetch("/api/" + what + (arg ? "/" + arg : ""), {method: "POST", headers: {"X-Ouro-Token": TOKEN}});
   tick();
@@ -258,6 +285,8 @@ async function tick() {
   table("running", [["exp", r => r.id], ["round", r => r.round_id], ["task", r => r.task], ["worker", r => r.worker], ["direction", r => (r.direction || "").slice(0, 50)], ["turns", r => r.turns], ["evals", r => r.evals], ["best dev", r => f(r.best_dev)], ["cost", r => "$" + r.cost.toFixed(2)], ["denials", r => r.denials], ["last tools", r => r.last_tools.join(",")]], s.running,
     (tr, r) => { const c = tr.insertCell(); if (r.halt_requested) { c.textContent = "halting"; c.className = "alert"; } else { const b = document.createElement("button"); b.textContent = "Halt"; b.className = "danger"; b.onclick = () => act("halt", r.id); c.appendChild(b); } });
   table("recent", [["exp", r => r.id], ["task", r => r.task], ["direction", r => (r.direction || "").slice(0, 50)], ["stop", r => r.stop_reason], ["parent", r => f(r.parent_score)], ["held-out", r => f(r.holdout_score)], ["turns", r => r.turns], ["evals", r => r.evals], ["cost", r => "$" + (r.cost_usd || 0).toFixed(2)], ["review", r => r.review ? JSON.parse(r.review).verdict : "-"]], s.recent);
+  document.getElementById("heldsec").hidden = !(s.held && s.held.length);
+  table("held", [["program", r => r.id], ["task", r => r.task], ["exp", r => r.experiment_id], ["held-out", r => f(r.holdout_score)]], s.held || []);
   table("genomes", [["genome", r => r.id], ["gen", r => r.generation], ["status", r => r.status], ["fitness", r => f(r.fitness)], ["evals", r => r.evals], ["rationale", r => (r.rationale || "").slice(0, 80)]], s.genomes);
   const ev = document.getElementById("events"); ev.replaceChildren();
   s.events.forEach(e => { const d = document.createElement("div"); d.className = e.level === "alert" || e.level === "error" ? "alert" : (e.level === "warn" ? "warn" : ""); d.textContent = e.line; ev.appendChild(d); });
@@ -269,15 +298,103 @@ tick(); setInterval(tick, 2000);
 DEFAULT_PORT = 8787
 
 
-def make_server(cfg: Config, host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> tuple[ThreadingHTTPServer, str]:
+WILDCARD_HOSTS = ("0.0.0.0", "::", "")
+
+
+class _Server6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def host_part(header: str) -> str:
+    """The host of a Host header: lowercased, without the port, IPv6 brackets or a trailing dot."""
+    h = header.strip().lower()
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end > 0 else ""
+    if h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+def _is_ip(h: str) -> bool:
+    try:
+        ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return True
+
+
+def own_names() -> set[str]:
+    """Names this machine answers to on its own network, from its hostname."""
+    out: set[str] = set()
+    name = socket.gethostname().lower().rstrip(".")
+    if name:
+        short = name.removesuffix(".local")
+        out |= {name, short, f"{short}.local", short.split(".")[0]}
+    return out
+
+
+def lan_host_ok(host: str, names: set[str], suffixes: tuple[str, ...] = ()) -> bool:
+    """Host check for a wildcard bind. Other machines reach the dashboard by IP address,
+    by this machine's own name (in ``names``, with any ``serve --allow-host`` names), or
+    by an mDNS ``.local`` name. A DNS-rebinding page cannot send any of these: its
+    requests carry the attacker's own DNS name. ``suffixes`` are ``--allow-host '*.domain'``
+    patterns, as ``.domain``."""
+    return (_is_ip(host) or host == "localhost" or host.endswith((".localhost", ".local")) or host in names
+            or _under(host, suffixes))
+
+
+def _under(host: str, suffixes: tuple[str, ...]) -> bool:
+    return bool(host) and bool(suffixes) and host.endswith(suffixes)
+
+
+ALLOW_HOST_HELP = "--allow-host takes a host name, '*.' followed by a domain (any name under it), or '*' (any host)"
+
+
+def parse_allow_hosts(values: Iterable[str]) -> tuple[set[str], tuple[str, ...], bool]:
+    """``serve --allow-host`` values: (exact names, ``.domain`` suffixes from ``*.domain``,
+    whether ``*`` was given). Each value may hold several names separated by commas (or
+    spaces). Any other use of ``*`` raises ValueError instead of quietly matching nothing."""
+    names: set[str] = set()
+    suffixes: set[str] = set()
+    accept_all = False
+    for value in values:
+        for v in str(value).replace(",", " ").split():
+            if v == "*":
+                accept_all = True
+                continue
+            if v.startswith("*."):
+                domain = host_part(v[2:])
+                if not domain or "*" in domain or domain.startswith(".") or _is_ip(domain):
+                    raise ValueError(f"{ALLOW_HOST_HELP}; got {v!r}")
+                suffixes.add("." + domain)  # names under the domain, not the domain itself
+                continue
+            if "*" in v:
+                raise ValueError(f"{ALLOW_HOST_HELP}; got {v!r}")
+            name = host_part(v)
+            if name:
+                names.add(name)
+    return names, tuple(sorted(suffixes)), accept_all
+
+
+def make_server(cfg: Config, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
+                allow_hosts: Iterable[str] = ()) -> tuple[ThreadingHTTPServer, str]:
     """A local dashboard. Binds to localhost by default; every write needs the
     per-process token embedded in the page, and requests with a foreign Host header
-    are refused (DNS-rebinding protection). If the port is taken by another program,
-    a free port is used instead; the returned URL is the one to open."""
+    are refused (DNS-rebinding protection). A wildcard bind (0.0.0.0, ::) serves other
+    machines too, so it also accepts IP addresses, this machine's names and ``.local``
+    names (see lan_host_ok). ``allow_hosts`` adds names (a reverse proxy's, say) for any
+    bind, comma-separated or not; ``*.domain`` adds every name under domain and ``*``
+    accepts every Host header (see parse_allow_hosts; other wildcards raise ValueError).
+    If the port is taken by another program, a free port is used instead; the returned
+    URL is the one to open."""
+    extra, suffixes, accept_all = parse_allow_hosts(allow_hosts)  # before anything is opened: it may raise
     store, tasks, kill = open_readonly(cfg)
     token = secrets.token_urlsafe(24)
     page = PAGE.replace("__TOKEN__", token).encode()
     allowed_hosts: set[str] = set()  # filled in once the real port is known
+    any_host = host in WILDCARD_HOSTS
+    lan_names = own_names() | extra
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a: Any) -> None:  # quiet
@@ -289,12 +406,19 @@ def make_server(cfg: Config, host: str = "127.0.0.1", port: int = DEFAULT_PORT) 
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'")
+            # No framing: a page that frames the dashboard could trick a click on its controls.
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
 
         def _host_ok(self) -> bool:
-            return self.headers.get("Host", "") in allowed_hosts
+            header = self.headers.get("Host", "")
+            if accept_all or header in allowed_hosts:
+                return True
+            name = host_part(header)
+            return lan_host_ok(name, lan_names, suffixes) if any_host else (name in extra or _under(name, suffixes))
 
         def do_GET(self) -> None:  # noqa: N802
             if not self._host_ok():
@@ -318,17 +442,24 @@ def make_server(cfg: Config, host: str = "127.0.0.1", port: int = DEFAULT_PORT) 
             elif parts[:2] == ["api", "resume"]:
                 kill.clear()
             elif parts[:2] == ["api", "halt"] and len(parts) == 3 and parts[2].isdigit():
+                # A halt on an id that is not running would wait for, and stop, a future experiment.
+                if not store.experiment_running(int(parts[2])):
+                    return self._send(404, b'{"error":"no running experiment with that id"}')
                 kill.halt(int(parts[2]), "halted from the web dashboard", by="human")
             else:
                 return self._send(404, b'{"error":"not found"}')
             self._send(200, b'{"ok":true}')
 
+    server_cls = _Server6 if ":" in host else ThreadingHTTPServer
     try:
-        srv = ThreadingHTTPServer((host, port), Handler)
+        srv = server_cls((host, port), Handler)
     except OSError as e:
         if e.errno != errno.EADDRINUSE:
             raise
-        srv = ThreadingHTTPServer((host, 0), Handler)  # port taken: let the OS pick a free one
+        srv = server_cls((host, 0), Handler)  # port taken: let the OS pick a free one
     real = srv.server_address[1]
-    allowed_hosts.update({f"{host}:{real}", f"localhost:{real}", f"127.0.0.1:{real}", f"[::1]:{real}"})
-    return srv, f"http://{host}:{real}/"
+    hostport = f"[{host}]:{real}" if ":" in host else f"{host}:{real}"
+    allowed_hosts.update({hostport, f"localhost:{real}", f"127.0.0.1:{real}", f"[::1]:{real}"})
+    if any_host:  # open it locally; 0.0.0.0 is not an address browsers should be sent to
+        hostport = f"[::1]:{real}" if ":" in host else f"127.0.0.1:{real}"
+    return srv, f"http://{hostport}/"

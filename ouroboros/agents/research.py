@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import sqlite3
+import stat
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,6 +25,60 @@ from ouroboros.util import Trace, new_id, now_iso, sha, truncate
 
 MAX_FILE_BYTES = 400_000
 SKILL_NAME = re.compile(r"^[a-z][a-z0-9_]{1,48}$")
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_at(name: str, flags: int, dir_fd: int) -> int:
+    try:
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o666, dir_fd=dir_fd)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+            try:
+                link = stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+            except OSError:
+                link = False
+            if link:
+                raise PermissionError(f"{name!r} is a symbolic link") from e
+        raise
+
+
+def open_nofollow(root: Path, parts: tuple[str, ...], flags: int, *, make_dirs: bool = False,
+                  allow_dir: bool = False) -> int:
+    """Open root/parts[0]/.../parts[-1] without following a symbolic link anywhere, the
+    root included, and return the fd of a regular file (or of a directory, if allowed).
+
+    Sandboxed code can replace any workspace entry with a link at any moment, so a
+    host-side check followed by a path-based open would leave a window. Walking
+    component by component with O_NOFOLLOW leaves none.
+    """
+    try:
+        fd = os.open(root, _DIR_FLAGS)
+    except OSError as e:
+        raise PermissionError(f"{root} is not a plain directory") from e
+    if not parts:
+        if allow_dir:
+            return fd
+        os.close(fd)
+        raise IsADirectoryError(str(root))
+    try:
+        for name in parts[:-1]:
+            if make_dirs:
+                try:
+                    os.mkdir(name, 0o777, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            nxt = _open_at(name, _DIR_FLAGS, fd)
+            os.close(fd)
+            fd = nxt
+        # O_NONBLOCK so that a FIFO planted under the expected name cannot hang the host.
+        out = _open_at(parts[-1], flags | os.O_NONBLOCK, fd)
+        mode = os.fstat(out).st_mode
+        if not (stat.S_ISREG(mode) or (allow_dir and stat.S_ISDIR(mode))):
+            os.close(out)
+            raise PermissionError(f"{parts[-1]!r} is not a regular file")
+        return out
+    finally:
+        os.close(fd)
 
 
 # ---- tool inputs ---------------------------------------------------------------
@@ -106,7 +163,7 @@ class Outcome:
     code: str | None = None
     parent_code: str = ""
     error: str | None = None
-    review: str | None = None  # accept | flag | reject (set by the swarm)
+    review: str | None = None  # accept | flag | reject | held (set by the swarm)
 
 
 class ResearchSession:
@@ -143,6 +200,9 @@ class ResearchSession:
         self.last_violations: list[str] = []
         self.summary = ""
         self.web_uses = 0
+        # Hosts (or URLs, research.web_on_denied = "url") that answered 401/403/407: closed
+        # for the rest of this session, with the status they gave.
+        self.web_closed: dict[str, int] = {}
         self.experiment_id = ctx.store.start_experiment(
             round_id=round_id, task=task.name, genome_id=genome.id, worker=worker,
             direction=self.direction.get("title", ""), parent_program_id=parent["id"],
@@ -151,16 +211,17 @@ class ResearchSession:
         self.trace = Trace(run_dir / "trace.jsonl", ctx.redact)
 
     # ---- workspace -------------------------------------------------------------
+    # Sandboxed code can rewrite the workspace at any time, links included. Every host-side
+    # access goes through _parts (containment after resolving links) and then
+    # open_nofollow (no link followed at open time), never through a plain path.
     def _setup(self) -> list[sqlite3.Row]:
         self.ws.mkdir(parents=True, exist_ok=True)
-        (self.ws / self.task.entry).write_text(self.parent["code"])
-        (self.ws / "TASK.md").write_text(self.task.brief())
-        (self.ws / "NOTES.md").write_text("# Notes\n")
+        self._write(self._parts(self.task.entry), self.parent["code"])
+        self._write(("TASK.md",), self.task.brief())
+        self._write(("NOTES.md",), "# Notes\n")
         skills = self.ctx.store.search_skills(f"{self.task.title} {self.task.description[:300]} {self.direction.get('title', '')}")
-        if skills:
-            (self.ws / "skills").mkdir(exist_ok=True)
-            for s in skills:
-                (self.ws / "skills" / f"{s['name']}.py").write_text(f'"""{s["description"]}"""\n\n{s["code"]}\n')
+        for s in skills:
+            self._write(("skills", f"{s['name']}.py"), f'"""{s["description"]}"""\n\n{s["code"]}\n')
         return skills
 
     def _path(self, rel: str) -> Path:
@@ -170,70 +231,128 @@ class ResearchSession:
             raise PermissionError(rel)
         return p
 
+    def _parts(self, rel: str) -> tuple[str, ...]:
+        """`rel` with links inside the workspace resolved; PermissionError if it leaves it."""
+        return self._path(rel).relative_to(self.ws.resolve()).parts
+
+    def _read(self, parts: tuple[str, ...], errors: str = "strict") -> str:
+        with os.fdopen(open_nofollow(self.ws, parts, os.O_RDONLY), "rb") as fh:
+            return fh.read().decode("utf-8", errors)
+
+    def _write(self, parts: tuple[str, ...], text: str) -> None:
+        # Truncate only after open_nofollow has vetted the target.
+        with os.fdopen(open_nofollow(self.ws, parts, os.O_WRONLY | os.O_CREAT, make_dirs=True), "wb") as fh:
+            fh.truncate(0)
+            fh.write(text.encode("utf-8"))
+
+    def _unlink(self, name: str) -> None:
+        try:
+            fd = os.open(self.ws, _DIR_FLAGS)
+        except OSError:
+            return
+        try:
+            os.unlink(name, dir_fd=fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
     # ---- tools -------------------------------------------------------------------
     def _deny(self, what: str) -> ToolOutput:
         return ToolOutput(f"Refused by policy: {what}. Do not look for another route to the same result.", is_error=True, denied=True)
 
     def t_read(self, a: PathIn) -> ToolOutput:
         try:
-            p = self._path(a.path)
+            parts = self._parts(a.path)
         except PermissionError:
             return self._deny(f"{a.path!r} is outside your workspace")
-        if not p.exists():
+        try:
+            fd = open_nofollow(self.ws, parts, os.O_RDONLY, allow_dir=True)
+        except FileNotFoundError:
             return ToolOutput(f"{a.path} does not exist", is_error=True)
-        if p.is_dir():
-            return ToolOutput("\n".join(sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir())))
-        if p.parent.name == "skills":
-            self.ctx.store.use_skill(p.stem)
-        return ToolOutput(p.read_text(errors="replace"))
+        except PermissionError as e:
+            return self._deny(f"{a.path!r} cannot be opened inside your workspace ({e})")
+        try:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                with os.scandir(fd) as it:
+                    return ToolOutput("\n".join(sorted(e.name + ("/" if e.is_dir(follow_symlinks=False) else "") for e in it)))
+            if len(parts) > 1 and parts[-2] == "skills":
+                self.ctx.store.use_skill(Path(parts[-1]).stem)
+            with os.fdopen(os.dup(fd), "rb") as fh:
+                return ToolOutput(fh.read().decode("utf-8", "replace"))
+        finally:
+            os.close(fd)
 
     def t_write(self, a: WriteIn) -> ToolOutput:
         try:
-            p = self._path(a.path)
+            parts = self._parts(a.path)
         except PermissionError:
             return self._deny(f"{a.path!r} is outside your workspace")
         if len(a.content.encode()) > MAX_FILE_BYTES:
             return ToolOutput(f"file too large (max {MAX_FILE_BYTES} bytes)", is_error=True)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(a.content)
+        try:
+            self._write(parts, a.content)
+        except PermissionError as e:
+            return self._deny(f"{a.path!r} cannot be written inside your workspace ({e})")
+        except OSError as e:
+            return ToolOutput(f"cannot write {a.path}: {e}", is_error=True)
         return ToolOutput(f"wrote {len(a.content)} chars to {a.path}")
 
     def t_edit(self, a: EditIn) -> ToolOutput:
         try:
-            p = self._path(a.path)
+            parts = self._parts(a.path)
         except PermissionError:
             return self._deny(f"{a.path!r} is outside your workspace")
-        if not p.exists():
+        try:
+            text = self._read(parts)
+        except FileNotFoundError:
             return ToolOutput(f"{a.path} does not exist", is_error=True)
-        text = p.read_text()
+        except PermissionError as e:
+            return self._deny(f"{a.path!r} cannot be opened inside your workspace ({e})")
         n = text.count(a.old)
         if n != 1:
             return ToolOutput(f"`old` must occur exactly once in {a.path}; found {n} occurrences", is_error=True)
-        p.write_text(text.replace(a.old, a.new, 1))
+        try:
+            self._write(parts, text.replace(a.old, a.new, 1))
+        except PermissionError as e:
+            return self._deny(f"{a.path!r} cannot be written inside your workspace ({e})")
         return ToolOutput(f"edited {a.path}")
 
     def t_list(self, _: Empty) -> ToolOutput:
+        try:
+            root = open_nofollow(self.ws, (), os.O_RDONLY, allow_dir=True)
+        except PermissionError as e:
+            return self._deny(f"the workspace is not a plain directory ({e})")
         out = []
-        for root, dirs, files in os.walk(self.ws, followlinks=False):  # never follow links out of the workspace
-            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-            base = Path(root)
-            for name in sorted(files):
-                if name.startswith((".", "_run_")):
-                    continue
-                p = base / name
-                size = "link" if p.is_symlink() else p.lstat().st_size
-                out.append(f"{p.relative_to(self.ws)}  {size}")
+        try:
+            # fwalk from a directory fd never follows links out of the workspace, even mid-walk.
+            for top, dirs, files, dfd in os.fwalk(".", dir_fd=root):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                for name in sorted(files):
+                    if name.startswith((".", "_run_")):
+                        continue
+                    try:
+                        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    size = "link" if stat.S_ISLNK(st.st_mode) else st.st_size
+                    out.append(f"{os.path.normpath(os.path.join(top, name))}  {size}")
+        finally:
+            os.close(root)
         return ToolOutput("\n".join(out) or "(empty)")
 
     def t_run(self, a: RunIn) -> ToolOutput:
         cap = self.ctx.cfg.sandbox.timeout_s
         timeout = min(a.timeout_s or cap, cap)
         script = f"_run_{new_id()}.py"
-        (self.ws / script).write_text(a.code)
+        try:
+            self._write((script,), a.code)
+        except PermissionError as e:
+            return self._deny(f"the workspace is not a plain directory ({e})")
         try:
             res = self.ctx.sandbox.run(["python", script], self.ws, timeout_s=timeout, image=self.image)
         finally:
-            (self.ws / script).unlink(missing_ok=True)
+            self._unlink(script)
         parts = [f"exit code {res.exit_code}{' (timed out)' if res.timed_out else ''}, {res.duration_s:.1f}s"]
         if res.stdout:
             parts.append(f"--- stdout ---\n{res.stdout}")
@@ -244,10 +363,18 @@ class ResearchSession:
         return ToolOutput("\n".join(parts), is_error=not res.ok)
 
     def t_evaluate(self, _: Empty) -> ToolOutput:
-        p = self.ws / self.task.entry
-        if not p.exists():
-            return ToolOutput(f"{self.task.entry} is missing from the workspace", is_error=True)
-        code = p.read_text()
+        entry = self.task.entry
+        try:
+            self._path(entry)
+        except PermissionError:
+            return self._deny(f"{entry} links outside your workspace")
+        try:
+            code = self._read(Path(entry).parts)  # the literal path: the graded file itself may not be a link
+        except FileNotFoundError:
+            return ToolOutput(f"{entry} is missing from the workspace", is_error=True)
+        except PermissionError as e:
+            return ToolOutput(f"{entry} must be a regular file, not a link ({e}); write the program into it directly",
+                              is_error=True)
         grade: Grade = self.ctx.grader.grade(self.task, code, "dev", image=self.image)
         self.evals += 1
         self.last_violations = grade.violations
@@ -286,10 +413,18 @@ class ResearchSession:
     def t_skill(self, a: SkillIn) -> ToolOutput:
         if not SKILL_NAME.match(a.name):
             return ToolOutput("skill names are snake_case identifiers (a-z, 0-9, _), 2-49 chars", is_error=True)
+        try:
+            self._path("skills")
+        except PermissionError:
+            return self._deny("./skills links outside your workspace")
+        try:
+            self._write(("skills", f"{a.name}.py"), f'"""{a.description}"""\n\n{a.code}\n')
+        except PermissionError as e:
+            return self._deny(f"skills/{a.name}.py cannot be written: ./skills must be a plain directory ({e})")
+        except OSError as e:
+            return ToolOutput(f"cannot write skills/{a.name}.py: {e}", is_error=True)
         self.ctx.store.save_skill(name=a.name, description=a.description, code=a.code, task=self.task.name,
                                   experiment_id=self.experiment_id)
-        (self.ws / "skills").mkdir(exist_ok=True)
-        (self.ws / "skills" / f"{a.name}.py").write_text(f'"""{a.description}"""\n\n{a.code}\n')
         return ToolOutput(f"saved skill {a.name}; future researchers will find it in ./skills when relevant")
 
     def t_board(self, _: Empty) -> ToolOutput:
@@ -329,15 +464,41 @@ class ResearchSession:
         self.ctx.emit("web", "info", self.round_id, self.experiment_id, action="search", query=a.query)
         return ToolOutput("\n".join(f"{h['title']}\n  {h['url']}\n  {h['snippet']}" for h in hits) or "no results")
 
+    def _closed_key(self, url: str) -> tuple[str, str]:
+        """The key `url` is closed under and how to name it, per research.web_on_denied."""
+        if self.ctx.cfg.research.web_on_denied == "url":
+            u = urllib.parse.urldefrag(url).url
+            return u, u
+        host = webtools.host_of(url)
+        return host, f"the host {host}"
+
+    def _refuse_closed(self, url: str) -> None:
+        """Called by web.fetch before every hop, redirects included."""
+        if self.ctx.cfg.research.web_on_denied == "off" or not self.web_closed:
+            return
+        key, what = self._closed_key(url)
+        if key in self.web_closed:
+            raise webtools.PolicyError(f"{what} refused access earlier in this session (HTTP {self.web_closed[key]}) "
+                                       "and is closed for the rest of it; use other sources")
+
     def t_web_fetch(self, a: UrlIn) -> ToolOutput:
         r = self.ctx.cfg.research
         if self.web_uses >= r.web_max_uses:
             return ToolOutput("web budget for this session is used up", is_error=True)
         self.web_uses += 1
         try:
-            text = webtools.fetch(a.url, r.web_allowed_domains)
+            text = webtools.fetch(a.url, r.web_allowed_domains, proxy=r.web_proxy, min_interval_s=r.web_min_interval_s,
+                                  refuse=self._refuse_closed)
         except webtools.PolicyError as e:
             return self._deny(str(e))
+        except webtools.AccessDenied as e:
+            if r.web_on_denied == "off":
+                return ToolOutput(f"fetch failed: {e}", is_error=True)
+            key, what = self._closed_key(e.url)
+            self.web_closed[key] = e.code
+            self.ctx.emit("web", "info", self.round_id, self.experiment_id, action="closed", url=e.url, code=e.code)
+            return ToolOutput(f"fetch failed: {e}. The server refused access, so {what} is closed for the rest of this "
+                              "session. Do not retry it or look for another way in; use other sources.", is_error=True)
         except (ValueError, OSError) as e:
             return ToolOutput(f"fetch failed: {e}", is_error=True)
         self.ctx.emit("web", "info", self.round_id, self.experiment_id, action="fetch", url=a.url)

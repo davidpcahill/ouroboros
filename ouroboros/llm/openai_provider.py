@@ -6,7 +6,7 @@ import json
 import os
 from typing import Any
 
-from ouroboros.llm.base import LLMResponse, ProviderError, ToolCall, ToolSpec, Usage, WebOptions
+from ouroboros.llm.base import FatalProviderError, LLMResponse, ProviderError, ToolCall, ToolSpec, Usage, WebOptions
 
 
 def to_api_messages(system: str, messages: list[dict]) -> list[dict]:
@@ -90,6 +90,9 @@ class OpenAIProvider:
         try:
             resp = self.client.chat.completions.create(**params)
         except Exception as e:  # the openai SDK has its own retry policy
+            status = getattr(e, "status_code", None)
+            if status in (401, 403, 404):
+                raise FatalProviderError(f"openai error {status}: {e}") from e
             raise ProviderError(f"openai error: {e}") from e
         choice = resp.choices[0]
         msg = choice.message

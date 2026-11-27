@@ -23,12 +23,12 @@ class _Strict(BaseModel):
 class RoleModel(_Strict):
     """Per-role override, e.g. a different model for workers."""
 
-    provider: Literal["anthropic", "openai", "mock"] | None = None
+    provider: Literal["anthropic", "claude-cli", "openai", "mock"] | None = None
     model: str | None = None
 
 
 class LLMConfig(_Strict):
-    provider: Literal["anthropic", "openai", "mock"] = "anthropic"
+    provider: Literal["anthropic", "claude-cli", "openai", "mock"] = "anthropic"
     model: str = "claude-opus-5-5"
     max_tokens: int = Field(32000, ge=1024, le=128000)
     # "adaptive" sends thinking={"type": "adaptive"}; "omit" leaves the parameter out
@@ -44,6 +44,14 @@ class LLMConfig(_Strict):
     price_out: float | None = None
     timeout_s: float = 900.0
     max_retries: int = 4
+    # provider = "claude-cli": run calls through the `claude` command and its login
+    # (e.g. a claude.ai subscription), so no API key is needed.
+    cli_path: str = "claude"
+    # Each CLI call is a separate process (a few hundred MB), so cap how many run at once.
+    cli_max_concurrent: int = Field(2, ge=1, le=16)
+    # A subscription is not billed per token, so CLI calls count as $0 against budgets.
+    # True charges the CLI's own cost estimate instead.
+    cli_count_cost: bool = False
     roles: dict[str, RoleModel] = Field(default_factory=dict)
 
     @field_validator("roles")
@@ -195,12 +203,13 @@ class Config(_Strict):
 EXAMPLE_TOML = """\
 # Ouroboros configuration. Secrets come from the environment, never from this file:
 #   ANTHROPIC_API_KEY (or `ant auth login`); OPENAI_API_KEY for the openai provider.
+#   provider = "claude-cli" needs no key: it uses the `claude` command's login.
 
 data_dir = "ouroboros-data"
 git = true                      # commit run artifacts and genomes to a git repo in data_dir
 
 [llm]
-provider = "anthropic"          # anthropic | openai | mock
+provider = "anthropic"          # anthropic | claude-cli (your `claude` login) | openai | mock
 model = "claude-opus-5-5"
 max_tokens = 32000
 thinking = "adaptive"
@@ -208,6 +217,10 @@ refusal_fallback = true
 # Per-role models (lead, researcher, reviewer, synthesizer, improver), e.g.:
 # roles.researcher = { model = "claude-sonnet-5-5" }
 # Local / OpenAI-compatible: provider = "openai", base_url = "http://localhost:11434/v1"
+# Claude subscription: provider = "claude-cli" (after `claude auth login`)
+cli_path = "claude"             # claude-cli: the `claude` executable
+cli_max_concurrent = 2          # claude-cli: CLI processes at once (each uses a few hundred MB)
+cli_count_cost = false          # claude-cli: false counts subscription calls as $0 against budgets
 
 [sandbox]
 backend = "auto"                # auto | docker | local

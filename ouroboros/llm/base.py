@@ -56,6 +56,9 @@ class LLMResponse:
     raw: Any = None
     refusal: str | None = None
     extra: dict = field(default_factory=dict)
+    # Set by providers that know the real charge (e.g. 0.0 on a subscription);
+    # None means "price the usage from the pricing table".
+    cost_usd: float | None = None
 
 
 @dataclass
@@ -68,6 +71,10 @@ class WebOptions:
 
 class ProviderError(RuntimeError):
     """A provider call failed after the SDK's own retries."""
+
+
+class FatalProviderError(ProviderError):
+    """Retrying cannot help (bad or missing credentials, unknown model): stop the run."""
 
 
 class Provider(Protocol):

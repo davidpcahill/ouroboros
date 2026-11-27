@@ -1,11 +1,12 @@
 # Ouroboros configuration. Secrets come from the environment, never from this file:
 #   ANTHROPIC_API_KEY (or `ant auth login`); OPENAI_API_KEY for the openai provider.
+#   provider = "claude-cli" needs no key: it uses the `claude` command's login.
 
 data_dir = "ouroboros-data"
 git = true                      # commit run artifacts and genomes to a git repo in data_dir
 
 [llm]
-provider = "anthropic"          # anthropic | openai | mock
+provider = "anthropic"          # anthropic | claude-cli (your `claude` login) | openai | mock
 model = "claude-opus-5-5"
 max_tokens = 32000
 thinking = "adaptive"
@@ -13,6 +14,10 @@ refusal_fallback = true
 # Per-role models (lead, researcher, reviewer, synthesizer, improver), e.g.:
 # roles.researcher = { model = "claude-sonnet-5-5" }
 # Local / OpenAI-compatible: provider = "openai", base_url = "http://localhost:11434/v1"
+# Claude subscription: provider = "claude-cli" (after `claude auth login`)
+cli_path = "claude"             # claude-cli: the `claude` executable
+cli_max_concurrent = 2          # claude-cli: CLI processes at once (each uses a few hundred MB)
+cli_count_cost = false          # claude-cli: false counts subscription calls as $0 against budgets
 
 [sandbox]
 backend = "auto"                # auto | docker | local

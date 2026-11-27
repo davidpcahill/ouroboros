@@ -119,6 +119,15 @@ def cmd_tasks(args: argparse.Namespace) -> int:
     return 0
 
 
+def provider_failure(s) -> int:
+    """1 (after one clear message) if a fatal provider error stopped the run, else 0."""
+    reason = s.ctx.kill.local or ""
+    if reason.startswith("provider error: "):
+        console.print(f"[red]stopped:[/] {escape(reason.removeprefix('provider error: '))}")
+        return 1
+    return 0
+
+
 def cmd_baseline(args: argparse.Namespace) -> int:
     s = make_system(args)
     try:
@@ -137,18 +146,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         if args.live:
             for r in s.ctx.store.q("SELECT * FROM rounds ORDER BY id DESC LIMIT ?", (args.rounds,)):
                 console.print(f"round {r['id']} {r['task']}: {fmt(r['best_before'])} -> {fmt(r['best_after'])} ${r['cost_usd'] or 0:.2f}")
+        return provider_failure(s)
     finally:
         s.close()
-    return 0
 
 
 def cmd_evolve(args: argparse.Namespace) -> int:
     s = make_system(args)
     try:
         run_guarded(s, lambda: s.evolve(args.generations, None if args.live else print_generation), args.live)
+        return provider_failure(s)
     finally:
         s.close()
-    return 0
 
 
 def cmd_loop(args: argparse.Namespace) -> int:
@@ -157,10 +166,10 @@ def cmd_loop(args: argparse.Namespace) -> int:
         rep = run_guarded(s, lambda: s.loop(max_rounds=args.max_rounds, on_round=None if args.live else print_round,
                                             on_generation=None if args.live else print_generation), args.live)
         if rep:
-            console.print(f"loop finished: {rep.rounds} rounds, {rep.generations} generations ({rep.stopped_because})")
+            console.print(f"loop finished: {rep.rounds} rounds, {rep.generations} generations ({escape(rep.stopped_because or '')})")
+        return provider_failure(s)
     finally:
         s.close()
-    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -360,7 +369,7 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ouroboros", description="Recursive self-improvement for automated AI research.")
     p.add_argument("--version", action="version", version=f"ouroboros {__version__}")
     p.add_argument("-c", "--config", help="path to ouroboros.toml (default: ./ouroboros.toml if present)")
-    p.add_argument("--provider", choices=["anthropic", "openai", "mock"], help="override the LLM provider for every role")
+    p.add_argument("--provider", choices=["anthropic", "claude-cli", "openai", "mock"], help="override the LLM provider for every role")
     p.add_argument("--sandbox", choices=["auto", "docker", "local"], help="override the sandbox backend")
     p.add_argument("--data-dir", help="override data_dir")
     sub = p.add_subparsers(dest="command", required=True)

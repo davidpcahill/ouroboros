@@ -93,6 +93,7 @@ class Ouroboros:
         self.ctx.emit("loop_started", "info", max_rounds=limit)
         try:
             while limit is None or rep.rounds < limit:
+                self.ctx.kill.check()
                 r = self.research(rounds=1, on_round=on_round)[0]
                 rep.rounds += 1
                 if r.outcomes and all(o.stop_reason == "provider_error" for o in r.outcomes):

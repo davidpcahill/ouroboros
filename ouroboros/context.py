@@ -45,7 +45,7 @@ class Context:
 
     def web_mode(self, provider_name: str) -> str:
         mode = self.cfg.research.web
-        if mode == "server" and provider_name != "anthropic":
+        if mode == "server" and provider_name not in ("anthropic", "claude-cli"):
             return "host"
         return mode
 

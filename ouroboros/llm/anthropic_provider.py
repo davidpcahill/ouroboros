@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ouroboros.llm.base import LLMResponse, ProviderError, ToolCall, ToolSpec, Usage, WebOptions
+from ouroboros.llm.base import FatalProviderError, LLMResponse, ProviderError, ToolCall, ToolSpec, Usage, WebOptions
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 # Models that accept the server-side `fallbacks` parameter.
@@ -172,15 +172,25 @@ class AnthropicProvider:
         except anthropic.BadRequestError as e:
             raise ProviderError(f"bad request: {e.message}") from e
         except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as e:
-            raise ProviderError(f"authentication failed: {e.message}") from e
+            raise FatalProviderError(
+                f"Anthropic API authentication failed ({e.message}). Set a valid ANTHROPIC_API_KEY in your shell, "
+                "or use your Claude login instead: --provider claude-cli"
+            ) from e
         except anthropic.NotFoundError as e:
-            raise ProviderError(f"model or endpoint not found: {e.message}") from e
+            raise FatalProviderError(f"model or endpoint not found: {e.message}") from e
         except anthropic.RateLimitError as e:
             raise ProviderError(f"rate limited after retries: {e.message}") from e
         except anthropic.APIStatusError as e:
             raise ProviderError(f"API error {e.status_code}: {e.message}") from e
         except anthropic.APIConnectionError as e:
             raise ProviderError(f"connection error: {e}") from e
+        except TypeError as e:  # the SDK raises TypeError when it finds no credentials at all
+            if "authentication" not in str(e).lower():
+                raise
+            raise FatalProviderError(
+                "no Anthropic API credentials found. Set ANTHROPIC_API_KEY in your shell, "
+                "or use your Claude login instead: --provider claude-cli"
+            ) from e
         # Merge continuation segments into one assistant turn.
         text = "".join(b.text for b in raw_all if getattr(b, "type", "") == "text")
         calls = [

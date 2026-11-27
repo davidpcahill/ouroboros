@@ -5,9 +5,19 @@ from __future__ import annotations
 import threading
 
 from ouroboros.config import LLMConfig
-from ouroboros.llm.base import LLMResponse, Provider, ProviderError, ToolCall, ToolSpec, Usage, WebOptions
+from ouroboros.llm.base import (
+    FatalProviderError,
+    LLMResponse,
+    Provider,
+    ProviderError,
+    ToolCall,
+    ToolSpec,
+    Usage,
+    WebOptions,
+)
 
 __all__ = [
+    "FatalProviderError",
     "LLMResponse",
     "Provider",
     "ProviderError",
@@ -44,6 +54,17 @@ def make_provider(cfg: LLMConfig, provider: str | None = None, model: str | None
             api_key_env=cfg.api_key_env,
             timeout_s=cfg.timeout_s,
             max_retries=cfg.max_retries,
+        )
+    if provider == "claude-cli":
+        from ouroboros.llm.claude_cli_provider import ClaudeCLIProvider
+
+        return ClaudeCLIProvider(
+            model,
+            executable=cfg.cli_path,
+            timeout_s=cfg.timeout_s,
+            max_retries=cfg.max_retries,
+            max_concurrent=cfg.cli_max_concurrent,
+            count_cost=cfg.cli_count_cost,
         )
     if provider == "mock":
         from ouroboros.llm.mock import MockProvider

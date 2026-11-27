@@ -110,11 +110,14 @@ sandbox, costs nothing and takes a few seconds:
 ouroboros demo
 ```
 
-Then run it with Claude:
+Then run it with Claude, using either an API key or your Claude subscription:
 
 ```bash
-export ANTHROPIC_API_KEY=...        # never put keys in config files
-ouroboros init                      # writes ouroboros.toml (see ouroboros.example.toml)
+export ANTHROPIC_API_KEY=...        # API key; never put keys in config files
+# or: no key at all, through your `claude` login (Claude Code, e.g. a claude.ai subscription)
+claude auth status                  # check you are logged in (`claude auth login` if not)
+ouroboros init                      # writes ouroboros.toml; for the login, set [llm] provider = "claude-cli"
+                                    # (or add --provider claude-cli to each command)
 ouroboros baseline                  # grade each task's seed program on held-out seeds
 ouroboros run --live                # one swarm round with the live dashboard
 ouroboros loop --live               # research continuously, evolving the team every few rounds
@@ -229,10 +232,24 @@ grading time.
   and server-side web tools.
 - **Per role:** each role can use a different model, for example
   `[llm.roles] researcher = { model = "claude-sonnet-5-5" }`.
+- **`provider = "claude-cli"`:** runs every call through the `claude` command and its login, so a
+  claude.ai subscription works with no API key. Each call is a separate `claude -p` process with no
+  built-in tools, no settings files (so none of your hooks, CLAUDE.md or plugins), no MCP servers
+  and no saved session; any `ANTHROPIC_API_KEY` in the environment is removed so the login is
+  used. With `web = "server"` the CLI gets only WebSearch and WebFetch (WebFetch limited to
+  `web_allowed_domains` when set). Subscription calls count as $0 against budgets
+  (`cli_count_cost = true` charges the CLI's own estimate instead), so use `max_rounds` and the
+  dashboard's stop button to bound a run. `cli_max_concurrent` (default 2) caps how many CLI
+  processes run at once. Each process takes a few hundred MB, so keep it low on small machines.
+  Calls are slower than the API (the CLI starts fresh each time), and usage counts toward your
+  plan's limits.
 - **`provider = "openai"`:** works with OpenAI and with any OpenAI-compatible server, such as
   Ollama or vLLM, through `base_url`.
 - **`provider = "mock"`:** a free, offline random-mutation baseline. It is a useful control: an LLM
   team should beat it.
+
+A provider error that retrying cannot fix (bad or missing credentials, an unknown model) stops the
+whole run at once with one message saying what to do, instead of failing every agent in turn.
 
 ## Project layout
 
@@ -249,7 +266,7 @@ ouroboros/
   grader.py         external grader; ouro_eval.py is its protocol; integrity.py is the tamper scan
   archive.py        program archive, parent selection, lineage
   sandbox/          docker and local (seatbelt / bubblewrap) backends
-  llm/              anthropic, openai-compatible and mock providers
+  llm/              anthropic, claude-cli (subscription login), openai-compatible and mock providers
   monitor.py        watchdog, terminal and web dashboards
   report.py         HTML report
   store.py          SQLite (WAL, FTS5)

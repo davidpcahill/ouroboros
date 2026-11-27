@@ -125,3 +125,46 @@ def test_mock_mutation_changes_one_number():
     out = mutate_constants(code, random.Random(3))
     diffs = [(a, b) for a, b in zip(code.splitlines(), out.splitlines()) if a != b]
     assert len(diffs) == 1 and "# C = 5" in out
+
+
+def raising_client(exc):
+    @contextmanager
+    def stream(**params):
+        raise exc
+        yield  # pragma: no cover
+
+    return NS(messages=NS(stream=stream), beta=NS(messages=NS(stream=stream)))
+
+
+def test_missing_anthropic_credentials_are_fatal_and_point_at_the_cli_login():
+    import pytest
+
+    from ouroboros.llm.base import FatalProviderError
+
+    p = AnthropicProvider("claude-opus-5-5", client=raising_client(TypeError('"Could not resolve authentication method."')))
+    with pytest.raises(FatalProviderError, match="--provider claude-cli"):
+        p.complete(system="s", messages=[{"role": "user", "content": "go"}], tools=[])
+    p = AnthropicProvider("claude-opus-5-5", client=raising_client(TypeError("some other bug")))
+    with pytest.raises(TypeError):  # real bugs are not disguised as credential problems
+        p.complete(system="s", messages=[{"role": "user", "content": "go"}], tools=[])
+
+
+def test_openai_auth_errors_are_fatal():
+    import pytest
+
+    from ouroboros.llm.base import FatalProviderError, ProviderError
+
+    class Denied(Exception):
+        status_code = 401
+
+    class Busy(Exception):
+        status_code = 503
+
+    for exc, kind in ((Denied("bad key"), FatalProviderError), (Busy("overloaded"), ProviderError)):
+        def create(**params):
+            raise exc
+
+        p = OpenAIProvider("gpt", client=NS(chat=NS(completions=NS(create=create))))
+        with pytest.raises(kind) as info:
+            p.complete(system="s", messages=[{"role": "user", "content": "go"}], tools=[])
+        assert isinstance(info.value, FatalProviderError) == (kind is FatalProviderError)

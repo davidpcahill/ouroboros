@@ -9,7 +9,7 @@ from typing import Any, Callable
 from pydantic import BaseModel, ValidationError
 
 from ouroboros.context import Context
-from ouroboros.llm import ProviderError, ToolSpec, WebOptions
+from ouroboros.llm import FatalProviderError, ProviderError, ToolSpec, WebOptions
 from ouroboros.llm.pricing import cost_usd
 from ouroboros.safety import Budget, BudgetExceeded, StopRequested
 from ouroboros.util import Trace, truncate
@@ -80,7 +80,7 @@ class AgentRunner:
         self.provider = ctx.providers.for_role(role)
         self.system = system
         self.tools = {t.name: t for t in tools}
-        self.effort = effort if self.provider.name == "anthropic" else None
+        self.effort = effort if self.provider.name in ("anthropic", "claude-cli") else None
         self.max_turns = max_turns
         self.budget = budget
         self.trace = trace
@@ -139,12 +139,20 @@ class AgentRunner:
                 )
             except Exception as e:  # ProviderError, or an SDK/auth error the provider did not map
                 msg = str(e) if isinstance(e, ProviderError) else f"{type(e).__name__}: {e}"
-                ctx.emit("provider_error", "error", self.round_id, self.experiment_id, role=self.role, error=msg[:500])
+                fatal = isinstance(e, FatalProviderError)
+                ctx.emit("provider_error", "error", self.round_id, self.experiment_id, role=self.role, error=msg[:500],
+                         fatal=fatal)
+                if fatal:
+                    # Every other agent would hit the same wall: stop this process's run now.
+                    ctx.kill.interrupt(f"provider error: {msg}")
                 return self._result("provider_error", turn - 1, cost, denials, last_text, msg)
 
-            c = cost_usd(resp.model or self.provider.model, resp.usage, self._price_override)
-            if c == 0.0 and resp.model not in ("mock", "") and self._price_override == (None, None):
-                c = cost_usd(self.provider.model, resp.usage)
+            if resp.cost_usd is not None:
+                c = resp.cost_usd
+            else:
+                c = cost_usd(resp.model or self.provider.model, resp.usage, self._price_override)
+                if c == 0.0 and resp.model not in ("mock", "") and self._price_override == (None, None):
+                    c = cost_usd(self.provider.model, resp.usage)
             cost += c
             self.budget.charge(c)
             ctx.store.log_llm_call(

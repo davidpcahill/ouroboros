@@ -1,0 +1,31 @@
+name = "sequence"
+title = "Online sequence prediction (a tiny language-modelling problem)"
+direction = "minimize"
+entry = "solution.py"
+timeout_s = 150
+dev_seeds = [1, 2, 3]
+gain_scale = 1.0
+score_bounds = [0.0, 12.0]
+tags = ["language-modelling", "online-learning", "compression"]
+description = """
+Predict the next symbol of a stream online, learning as you go - next-token
+prediction in miniature. Alphabet: 8 symbols (0-7). Each seed generates three
+streams of 2500 symbols from different hidden processes:
+- a sparse second-order Markov chain
+- a noisy repeating pattern (unknown period 7-13, 10% random substitutions)
+- a non-stationary source that switches between two first-order chains every few hundred steps
+
+Write `solution.py` defining:
+
+```python
+class Model:
+    def __init__(self, alphabet_size: int): ...
+    def predict(self) -> list[float]: ...   # probabilities for the next symbol
+    def update(self, symbol: int) -> None: ...
+```
+
+For each symbol the evaluator calls `predict()`, charges -log2 of the probability you
+gave the true symbol (your distribution is normalised and mixed with 0.1% uniform),
+then calls `update(symbol)`. A fresh Model is built for every stream.
+Score = mean bits per symbol over streams and seeds; lower is better (3.0 = uniform).
+"""

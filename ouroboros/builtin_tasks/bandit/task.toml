@@ -1,0 +1,34 @@
+name = "bandit"
+title = "Exploration policy for multi-armed bandits"
+direction = "maximize"
+entry = "solution.py"
+timeout_s = 120
+dev_seeds = [1, 2, 3]
+gain_scale = 0.2
+score_bounds = [-20.0, 1.000001]
+tags = ["reinforcement-learning", "exploration", "online-learning"]
+description = """
+Design an exploration policy that does well across a family of stochastic
+multi-armed bandit problems, without knowing which kind of problem it faces.
+
+Each seed runs four environments, each with its own horizon:
+- Bernoulli arms with uniformly random means (10 arms, 2000 steps)
+- Bernoulli arms whose means are close together (10 arms, 2000 steps)
+- Gaussian rewards, unit noise, means ~ N(0, 1) (10 arms, 2000 steps)
+- Sparse Bernoulli: one good arm among 50 weak ones (50 arms, 3000 steps)
+
+Write `solution.py` defining:
+
+```python
+class Policy:
+    def __init__(self, n_arms: int, horizon: int): ...
+    def select(self) -> int: ...                       # arm to pull, 0 <= arm < n_arms
+    def update(self, arm: int, reward: float) -> None: ...
+```
+
+Score per environment = (expected reward of your pulls - random policy) / (oracle - random),
+so 0 is random play and 1 is always pulling the best arm. The task score is the mean
+over environments and seeds. The module-level `random` generator is seeded per
+environment, so stochastic policies are reproducible. Standard library only unless
+your sandbox image provides more.
+"""

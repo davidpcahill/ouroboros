@@ -1,0 +1,26 @@
+name = "regression"
+title = "Few-shot nonlinear regression"
+direction = "minimize"
+entry = "solution.py"
+timeout_s = 180
+dev_seeds = [1, 2, 3]
+score_bounds = [0.0, 1000000.0]
+tags = ["supervised-learning", "function-approximation"]
+description = """
+Learn an unknown smooth nonlinear function of 4 inputs from 160 noisy samples and
+predict it on 400 unseen points. Each seed draws a different function from the same
+family (mixtures of periodic, polynomial and interaction terms) plus Gaussian noise
+(sd 0.1); inputs are uniform on [-2, 2]^4.
+
+Write `solution.py` defining:
+
+```python
+def fit(X: list[list[float]], y: list[float]):
+    ...
+    return predict   # predict(X_new: list[list[float]]) -> list[float]
+```
+
+Score = test mean squared error divided by the variance of the test targets
+(normalised MSE): lower is better, 1.0 matches predicting the mean. Plain Python
+lists in and out; numpy is fine if the sandbox image has it.
+"""

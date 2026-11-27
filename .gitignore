@@ -3,8 +3,13 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.egg-info/
+build/
+dist/
+.pytest_cache/
 
-# Virtual Environment
+# Virtual environments
+.venv/
 venv/
 env/
 ENV/
@@ -14,11 +19,19 @@ ENV/
 .idea/
 *.swp
 *.swo
+.DS_Store
 
-# Project specific
+# Ouroboros run data (each data dir keeps its own git history)
+ouroboros.toml
+ouroboros-data/
+ouroboros-demo/
+*.db
+*.db-wal
+*.db-shm
+STOP
+
+# Old v1 files that may still be lying around
 access.txt
 config.ini
 *.log
-ouroboros.db
 experiments/
-experiments/.git/

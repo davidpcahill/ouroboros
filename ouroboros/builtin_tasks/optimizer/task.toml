@@ -1,0 +1,33 @@
+name = "optimizer"
+title = "A general-purpose gradient-based optimizer"
+direction = "minimize"
+entry = "solution.py"
+timeout_s = 120
+dev_seeds = [1, 2, 3]
+gain_scale = 4.0
+score_bounds = [-12.5, 30.0]
+tags = ["optimization", "learned-optimizers", "meta-learning"]
+description = """
+Design an optimizer that drives very different objectives to their minimum within a
+fixed budget of 150 gradient evaluations, using only what it observes.
+
+Each seed builds four problems:
+- an ill-conditioned rotated quadratic (dim 10, condition number 1000)
+- the Rosenbrock function (dim 6)
+- a quadratic with noisy gradients (dim 10, condition number 100)
+- L2-regularised logistic regression on synthetic data (dim 5, 200 examples)
+
+Write `solution.py` defining:
+
+```python
+class Optimizer:
+    def __init__(self, dim: int, budget: int): ...
+    def step(self, x: list[float], loss: float, grad: list[float]) -> list[float]:
+        ...  # return the next point to evaluate
+```
+
+The evaluator calls `step` `budget` times, feeding the loss and (possibly noisy)
+gradient at the point you returned last. Score = mean over problems of
+log10(f(x_final) - f* + 1e-12), lower is better (-12 is perfect). A diverged or
+non-finite iterate scores 30 on that problem.
+"""

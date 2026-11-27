@@ -1,0 +1,74 @@
+# Ouroboros configuration. Secrets come from the environment, never from this file:
+#   ANTHROPIC_API_KEY (or `ant auth login`); OPENAI_API_KEY for the openai provider.
+
+data_dir = "ouroboros-data"
+git = true                      # commit run artifacts and genomes to a git repo in data_dir
+
+[llm]
+provider = "anthropic"          # anthropic | openai | mock
+model = "claude-opus-5-5"
+max_tokens = 32000
+thinking = "adaptive"
+refusal_fallback = true
+# Per-role models (lead, researcher, reviewer, synthesizer, improver), e.g.:
+# roles.researcher = { model = "claude-sonnet-5-5" }
+# Local / OpenAI-compatible: provider = "openai", base_url = "http://localhost:11434/v1"
+
+[sandbox]
+backend = "auto"                # auto | docker | local
+image = "python:3.12-slim"      # sandbox/Dockerfile builds a numpy/scipy/sklearn/torch image
+memory = "1g"
+cpus = 1.0
+network = false                 # true gives sandboxed code network access
+timeout_s = 300
+# gpus = "all"
+# env_passthrough = ["HF_TOKEN"] # available in the sandbox when network = true
+# read_paths = ["datasets"]     # host paths readable inside the sandbox
+harden = true                   # non-root, read-only root fs, no capabilities
+allow_package_install = true    # researchers may request pip packages (docker)
+allow_dockerfile = false        # researchers may supply a full Dockerfile (docker)
+
+[research]
+max_turns = 40                  # cap per researcher session
+max_usd_per_experiment = 3.0    # 0 = unlimited
+max_wall_s = 3600               # wall-clock cap per researcher session
+holdout_seeds = 5
+tasks = []                      # empty = all discovered tasks
+task_dirs = []                  # extra task directories, e.g. ["tasks"]
+web = "server"                  # server (Anthropic web tools) | host (this process fetches) | off
+web_allowed_domains = []        # empty = any domain
+# google_cse_id = "..."         # host mode search; key read from $GOOGLE_API_KEY
+
+[swarm]
+max_workers = 4
+max_parallel = 2
+reviewer = true
+synthesizer = true
+
+[evolution]
+enabled = true
+benchmark_tasks = []            # tasks a genome is benchmarked on; empty = research tasks
+mode = "swarm"                  # swarm | single
+eval_turns = 12
+eval_workers = 2
+eval_repeats = 1                # more repeats = less noisy promotion decisions
+min_improvement = 0.02
+require_approval = false        # true = promotions wait for `ouroboros approve`
+rounds_between_generations = 3
+
+[safety]
+integrity = "block"             # block | warn | off  (evaluator-tampering checks)
+watchdog = "alert"              # alert | halt | off  (halting is human-only by default)
+max_policy_denials = 0          # opt-in: auto-halt an agent after N denials
+max_halts_before_stop = 0       # opt-in: auto-trip the kill switch after N halts
+max_consecutive_tool_errors = 0 # opt-in: end a session after N tool errors in a row
+alert_denials = 2
+alert_usd_per_round = 10.0
+
+[budget]
+max_total_usd = 50.0            # 0 = unlimited
+max_daily_usd = 20.0            # 0 = unlimited
+
+[loop]
+interval_minutes = 0
+# max_rounds = 20

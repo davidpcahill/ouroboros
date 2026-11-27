@@ -137,7 +137,7 @@ opt in.
 |---|---|
 | `ouroboros run --live` / `loop --live` | Shows the live terminal dashboard while research runs |
 | `ouroboros monitor` | The same dashboard from another terminal, attached to a running loop |
-| `ouroboros serve` | A web dashboard at http://127.0.0.1:8765 with Halt, Stop everything and Resume buttons. It listens on localhost only; writes need a per-process token, and requests with a foreign Host header are refused |
+| `ouroboros serve` | A web dashboard at http://127.0.0.1:8787 (or the free port it prints, if 8787 is taken) with Halt, Stop everything and Resume buttons. It listens on localhost only; writes need a per-process token, and requests with a foreign Host header are refused |
 | `ouroboros status` | Prints the current state once |
 | `ouroboros halt <experiment>` | Stops one agent at its next step |
 | `ouroboros stop [reason]` / `resume` | Sets or clears the kill switch (`data_dir/STOP`); every agent checks it before each step |

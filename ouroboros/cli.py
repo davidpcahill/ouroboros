@@ -193,7 +193,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         console.print("[yellow]warning: the dashboard has stop/halt controls; binding beyond localhost exposes them[/]")
     srv, url = make_server(cfg, args.host, args.port)
-    console.print(f"dashboard at {url}  (Ctrl-C to stop)")
+    if srv.server_address[1] != args.port:
+        console.print(f"[yellow]port {args.port} is in use by another program; using {srv.server_address[1]} instead[/]")
+    console.print(f"dashboard at [bold]{url}[/]  (data: {cfg.data_dir}; Ctrl-C to stop)")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -404,7 +406,7 @@ def parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("serve", help="live web dashboard with halt/stop controls (localhost)")
     s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--port", type=int, default=8787)
     s.set_defaults(fn=cmd_serve)
 
     s = sub.add_parser("report", help="write a static HTML report")

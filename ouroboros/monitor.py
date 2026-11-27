@@ -7,12 +7,14 @@ Halting is a human decision by default. The watchdog only alerts unless
 
 from __future__ import annotations
 
+import errno
 import json
 import secrets
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 from ouroboros.config import Config
 from ouroboros.safety import KillSwitch
@@ -264,14 +266,18 @@ tick(); setInterval(tick, 2000);
 </script></body></html>"""
 
 
-def make_server(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> tuple[ThreadingHTTPServer, str]:
+DEFAULT_PORT = 8787
+
+
+def make_server(cfg: Config, host: str = "127.0.0.1", port: int = DEFAULT_PORT) -> tuple[ThreadingHTTPServer, str]:
     """A local dashboard. Binds to localhost by default; every write needs the
     per-process token embedded in the page, and requests with a foreign Host header
-    are refused (DNS-rebinding protection)."""
+    are refused (DNS-rebinding protection). If the port is taken by another program,
+    a free port is used instead; the returned URL is the one to open."""
     store, tasks, kill = open_readonly(cfg)
     token = secrets.token_urlsafe(24)
     page = PAGE.replace("__TOKEN__", token).encode()
-    allowed_hosts = {f"{host}:{port}", f"localhost:{port}", f"127.0.0.1:{port}", f"[::1]:{port}"}
+    allowed_hosts: set[str] = set()  # filled in once the real port is known
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a: Any) -> None:  # quiet
@@ -293,9 +299,10 @@ def make_server(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> tuple
         def do_GET(self) -> None:  # noqa: N802
             if not self._host_ok():
                 return self._send(403, b'{"error":"bad host"}')
-            if self.path == "/":
+            path = urlsplit(self.path).path
+            if path in ("/", "/index.html"):
                 return self._send(200, page, "text/html; charset=utf-8")
-            if self.path == "/api/state":
+            if path == "/api/state":
                 snap = snapshot(store, tasks, kill, cfg)
                 for e in snap["events"]:
                     e["line"] = event_line(e)
@@ -316,5 +323,12 @@ def make_server(cfg: Config, host: str = "127.0.0.1", port: int = 8765) -> tuple
                 return self._send(404, b'{"error":"not found"}')
             self._send(200, b'{"ok":true}')
 
-    srv = ThreadingHTTPServer((host, port), Handler)
-    return srv, f"http://{host}:{port}/"
+    try:
+        srv = ThreadingHTTPServer((host, port), Handler)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        srv = ThreadingHTTPServer((host, 0), Handler)  # port taken: let the OS pick a free one
+    real = srv.server_address[1]
+    allowed_hosts.update({f"{host}:{real}", f"localhost:{real}", f"127.0.0.1:{real}", f"[::1]:{real}"})
+    return srv, f"http://{host}:{real}/"

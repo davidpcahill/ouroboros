@@ -105,3 +105,21 @@ def test_web_dashboard_refuses_foreign_host(server):
     _, port = server
     status, _ = request(port, "GET", "/api/state", {"Host": "evil.example:80"})
     assert status == 403
+
+
+def test_busy_port_falls_back_to_a_free_one(cfg):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        busy = taken.getsockname()[1]
+        srv, url = make_server(cfg, "127.0.0.1", busy)
+        try:
+            port = srv.server_address[1]
+            assert port != busy and url == f"http://127.0.0.1:{port}/"
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            assert request(port, "GET", "/")[0] == 200
+            assert request(port, "GET", "/?refresh=1")[0] == 200
+        finally:
+            srv.shutdown()
+            srv.server_close()
